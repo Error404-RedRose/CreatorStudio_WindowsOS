@@ -14,6 +14,7 @@ using UnityEditor;
 using UnityEditor.Compilation;
 using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
 
 namespace TwilightStudio.CreatorStudio
@@ -26,7 +27,7 @@ namespace TwilightStudio.CreatorStudio
     [InitializeOnLoad]
     public static class CreatorStudioBridge
     {
-        public const string BridgeVersion = "0.2.2";
+        public const string BridgeVersion = "0.3.0";
         const int FirstPort = 47823;
         const int LastPort = 47843;
         const string AutoStartKey = "TwilightStudio.CreatorStudio.Bridge.AutoStart";
@@ -36,6 +37,8 @@ namespace TwilightStudio.CreatorStudio
         static readonly ConcurrentQueue<Action> mainThreadQueue = new ConcurrentQueue<Action>();
         static readonly List<string> compileMessages = new List<string>();
         static readonly object compileLock = new object();
+        static readonly List<ConsoleEntry> consoleEntries = new List<ConsoleEntry>();
+        static readonly object consoleLock = new object();
         static List<PresenceMember> presenceMembers = new List<PresenceMember>();
         static bool compiling;
         static int activePort;
@@ -60,6 +63,11 @@ namespace TwilightStudio.CreatorStudio
             public float cameraRX;
             public float cameraRY;
             public float cameraRZ;
+            public float gameCameraX;
+            public float gameCameraY;
+            public float gameCameraZ;
+            public bool gameCameraValid;
+            public int presenceCount;
             public List<string> compileMessages = new List<string>();
             public List<HierarchyNode> hierarchy = new List<HierarchyNode>();
         }
@@ -73,6 +81,22 @@ namespace TwilightStudio.CreatorStudio
             public int depth;
             public bool active;
             public List<string> components = new List<string>();
+        }
+
+        [Serializable]
+        public class ConsoleEntry
+        {
+            public string type;
+            public string message;
+            public string stackTrace;
+            public string at;
+        }
+
+        [Serializable]
+        public class ConsoleResult
+        {
+            public bool ok;
+            public List<ConsoleEntry> entries = new List<ConsoleEntry>();
         }
 
         [Serializable]
@@ -149,6 +173,7 @@ namespace TwilightStudio.CreatorStudio
             public Vector3 position;
             public Vector3 rotation;
             public string color;
+            public float height = 0.62f;
         }
 
         [Serializable]
@@ -187,6 +212,7 @@ namespace TwilightStudio.CreatorStudio
         {
             EditorApplication.update += PumpMainThread;
             SceneView.duringSceneGui += OnSceneGui;
+            Application.logMessageReceivedThreaded += OnLogMessage;
             AssemblyReloadEvents.beforeAssemblyReload += Stop;
             EditorApplication.quitting += Stop;
             CompilationPipeline.compilationStarted += _ => compiling = true;
@@ -249,6 +275,12 @@ namespace TwilightStudio.CreatorStudio
             }
             catch { }
             listener = null;
+            try
+            {
+                if (presenceOverlay != null) UnityEngine.Object.DestroyImmediate(presenceOverlay);
+            }
+            catch { }
+            presenceOverlay = null;
             Debug.Log("[AI Creator Studio] Unity bridge stopped.");
         }
 
@@ -282,9 +314,37 @@ namespace TwilightStudio.CreatorStudio
             }
         }
 
-        static void OnAssemblyCompiled(string assemblyPath, CompilerMessage[] messages)
+        /* Real Unity console capture: everything the Console window receives, so
+         * runtime exceptions and warnings can be synced across the session, not
+         * only compile errors. */
+        static void OnLogMessage(string condition, string stackTrace, LogType type)
         {
-            lock (compileLock)
+            string level =
+                type == LogType.Error || type == LogType.Exception || type == LogType.Assert
+                    ? "error"
+                    : type == LogType.Warning
+                        ? "warning"
+                        : "info";
+            var entry = new ConsoleEntry
+            {
+                type = level,
+                message = string.IsNullOrEmpty(condition)
+                    ? "(empty console message)"
+                    : condition.Substring(0, Math.Min(condition.Length, 2000)),
+                stackTrace = string.IsNullOrEmpty(stackTrace)
+                    ? ""
+                    : stackTrace.Substring(0, Math.Min(stackTrace.Length, 1200)),
+                at = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture)
+            };
+            lock (consoleLock)
+            {
+                consoleEntries.Add(entry);
+                if (consoleEntries.Count > 200) consoleEntries.RemoveRange(0, consoleEntries.Count - 200);
+            }
+        }
+
+        static void OnAssemblyCompiled(string assemblyPath, CompilerMessage[] messages)
+        {            lock (compileLock)
             {
                 foreach (var message in messages)
                 {
@@ -365,6 +425,18 @@ namespace TwilightStudio.CreatorStudio
             if (path == "/state")
             {
                 return JsonUtility.ToJson(BuildState());
+            }
+
+            if (path == "/console")
+            {
+                int limit = Mathf.Clamp(ParseInt(request.QueryString["limit"], 80), 1, 200);
+                var snapshot = new List<ConsoleEntry>();
+                lock (consoleLock)
+                {
+                    int start = Math.Max(0, consoleEntries.Count - limit);
+                    snapshot = consoleEntries.GetRange(start, consoleEntries.Count - start);
+                }
+                return JsonUtility.ToJson(new ConsoleResult { ok = true, entries = snapshot });
             }
 
             if (path == "/viewport")
@@ -468,29 +540,173 @@ namespace TwilightStudio.CreatorStudio
             return int.TryParse(value, out parsed) ? parsed : fallback;
         }
 
+        static double presenceLastRepaint;
+        static GameObject presenceOverlay;
+        static Texture2D presenceOrbTexture;
+
         static void OnSceneGui(SceneView view)
         {
             if (presenceMembers == null || presenceMembers.Count == 0) return;
-            foreach (var member in presenceMembers)
+            Vector3 eye = view != null && view.camera != null ? view.camera.transform.position : Vector3.zero;
+            for (int index = 0; index < presenceMembers.Count; index++)
             {
+                var member = presenceMembers[index];
                 if (member == null) continue;
-                var color = ParsePresenceColor(member.color);
-                var position = member.position;
-                Handles.color = new Color(color.r, color.g, color.b, 0.16f);
-                Handles.DrawSolidDisc(position, Vector3.up, 0.5f);
-                Handles.color = color;
-                Handles.DrawWireDisc(position, Vector3.up, 0.5f);
-                Handles.DrawWireDisc(position, Vector3.up, 0.32f);
-                var label = string.IsNullOrEmpty(member.name) ? "Creator Studio" : "Creator Studio | " + member.name;
-                var style = new GUIStyle(GUI.skin.label)
-                {
-                    fontSize = 11,
-                    fontStyle = FontStyle.Bold,
-                    alignment = TextAnchor.MiddleCenter
-                };
-                style.normal.textColor = color;
-                Handles.Label(position + Vector3.up * 0.95f, label, style);
+                if ((member.position - eye).sqrMagnitude < 0.09f) continue;
+                DrawSceneOrb(member, ParsePresenceColor(member.color), index);
             }
+            SchedulePresenceRepaint();
+        }
+
+        /* Halo-style presence: a glowing orb that hovers above each member's
+         * head, with an orbiting ring and their Creator Studio name on top.
+         * Drawn with Handles.zTest = Always so it reads through walls and
+         * terrain, the same way a forge-mode player tag does. */
+        static void DrawSceneOrb(PresenceMember member, Color color, int index)
+        {
+            float time = (float)EditorApplication.timeSinceStartup;
+            float bob = Mathf.Sin(time * 1.6f + index * 1.7f) * 0.05f;
+            float pulse = 0.9f + Mathf.Sin(time * 2.4f + index * 0.9f) * 0.08f;
+            float lift = Mathf.Max(0.2f, member.height);
+            Vector3 head = member.position;
+            Vector3 orb = head + Vector3.up * (lift + bob);
+
+            var previousZTest = Handles.zTest;
+            Handles.zTest = CompareFunction.Always;
+            try
+            {
+                Handles.color = new Color(color.r, color.g, color.b, 0.26f);
+                Handles.DrawLine(head, orb);
+                Handles.DrawWireDisc(head, Vector3.up, 0.34f);
+
+                for (int shell = 3; shell >= 1; shell--)
+                {
+                    float radius = 0.1f + shell * 0.07f;
+                    Handles.color = new Color(color.r, color.g, color.b, 0.07f * pulse);
+                    Handles.SphereHandleCap(0, orb, Quaternion.identity, radius * 2f, EventType.Repaint);
+                }
+
+                Handles.color = new Color(color.r, color.g, color.b, 0.95f);
+                Handles.SphereHandleCap(0, orb, Quaternion.identity, 0.19f, EventType.Repaint);
+
+                Handles.color = new Color(1f, 1f, 1f, 0.55f);
+                Handles.SphereHandleCap(0, orb + Vector3.up * 0.03f, Quaternion.identity, 0.07f, EventType.Repaint);
+
+                var ringRotation = Quaternion.Euler(70f, time * 45f + index * 30f, 0f);
+                Handles.color = new Color(color.r, color.g, color.b, 0.75f);
+                Handles.DrawWireDisc(orb, ringRotation * Vector3.up, 0.4f * pulse);
+                Handles.DrawWireDisc(orb, ringRotation * Vector3.right, 0.34f * pulse);
+
+                string label = string.IsNullOrEmpty(member.name) ? "Creator Studio member" : member.name;
+                Handles.Label(orb + Vector3.up * (0.34f + 0.06f * pulse), label, PresenceLabelStyle(color));
+            }
+            finally
+            {
+                Handles.zTest = previousZTest;
+            }
+        }
+
+        static GUIStyle PresenceLabelStyle(Color color)
+        {
+            var style = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 11,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleCenter,
+                richText = true
+            };
+            style.normal.textColor = color;
+            return style;
+        }
+
+        static void SchedulePresenceRepaint()
+        {
+            double now = EditorApplication.timeSinceStartup;
+            if (now - presenceLastRepaint < 0.05) return;
+            presenceLastRepaint = now;
+            SceneView.RepaintAll();
+        }
+
+        /* Game view overlay: while playing, the same orb and name are drawn over
+         * the game camera so a member running the synced project sees the other
+         * editors tagged above their heads. */
+        public static void DrawPresenceOverlay()
+        {
+            if (presenceMembers == null || presenceMembers.Count == 0) return;
+            var camera = Camera.main;
+            if (camera == null) return;
+            if (Event.current == null || Event.current.type != EventType.Repaint) return;
+
+            float time = Time.realtimeSinceStartup;
+            var texture = PresenceOrbTexture();
+            for (int index = 0; index < presenceMembers.Count; index++)
+            {
+                var member = presenceMembers[index];
+                if (member == null) continue;
+                float bob = Mathf.Sin(time * 1.6f + index * 1.7f) * 0.05f;
+                Vector3 world = member.position + Vector3.up * (Mathf.Max(0.2f, member.height) + bob);
+                Vector3 screen = camera.WorldToScreenPoint(world);
+                if (screen.z <= 0.05f) continue;
+
+                float distance = Mathf.Max(0.5f, screen.z);
+                float size = Mathf.Clamp(320f / distance, 10f, 54f);
+                var color = ParsePresenceColor(member.color);
+                var rect = new Rect(screen.x - size * 0.5f, Screen.height - screen.y - size * 0.5f, size, size);
+
+                if (texture != null)
+                {
+                    GUI.color = new Color(color.r, color.g, color.b, 0.5f);
+                    GUI.DrawTexture(rect, texture);
+                    GUI.color = new Color(color.r, color.g, color.b, 0.95f);
+                    GUI.DrawTexture(new Rect(rect.x + size * 0.32f, rect.y + size * 0.32f, size * 0.36f, size * 0.36f), texture);
+                }
+
+                var style = PresenceLabelStyle(Color.white);
+                style.fontSize = Mathf.RoundToInt(Mathf.Clamp(size * 0.34f, 9f, 14f));
+                string label = string.IsNullOrEmpty(member.name) ? "Creator Studio member" : member.name;
+                var labelRect = new Rect(screen.x - 100f, rect.y - 21f, 200f, 18f);
+                var previousColor = GUI.color;
+                GUI.color = new Color(0f, 0f, 0f, 0.7f);
+                GUI.Label(new Rect(labelRect.x + 1f, labelRect.y + 1f, labelRect.width, labelRect.height), label, style);
+                GUI.color = color;
+                GUI.Label(labelRect, label, style);
+                GUI.color = previousColor;
+            }
+        }
+
+        static Texture2D PresenceOrbTexture()
+        {
+            if (presenceOrbTexture != null) return presenceOrbTexture;
+            const int size = 64;
+            var texture = new Texture2D(size, size, TextureFormat.RGBA32, false)
+            {
+                hideFlags = HideFlags.HideAndDontSave,
+                wrapMode = TextureWrapMode.Clamp
+            };
+            var pixels = new Color32[size * size];
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    float dx = (x + 0.5f) / size * 2f - 1f;
+                    float dy = (y + 0.5f) / size * 2f - 1f;
+                    float distance = Mathf.Sqrt(dx * dx + dy * dy);
+                    float alpha = Mathf.Pow(Mathf.Clamp01(1f - distance), 1.6f);
+                    pixels[y * size + x] = new Color32(255, 255, 255, (byte)Mathf.RoundToInt(alpha * 255f));
+                }
+            }
+            texture.SetPixels32(pixels);
+            texture.Apply();
+            presenceOrbTexture = texture;
+            return texture;
+        }
+
+        static void EnsurePresenceOverlay()
+        {
+            if (presenceOverlay != null) return;
+            presenceOverlay = new GameObject("Creator Studio Presence");
+            presenceOverlay.hideFlags = HideFlags.HideAndDontSave;
+            presenceOverlay.AddComponent<CreatorStudioPresenceOverlay>();
         }
 
         static Color ParsePresenceColor(string hex)
@@ -532,6 +748,16 @@ namespace TwilightStudio.CreatorStudio
                 state.cameraRY = euler.y;
                 state.cameraRZ = euler.z;
             }
+            var gameCamera = Camera.main;
+            if (gameCamera != null)
+            {
+                var gameTransform = gameCamera.transform;
+                state.gameCameraX = gameTransform.position.x;
+                state.gameCameraY = gameTransform.position.y;
+                state.gameCameraZ = gameTransform.position.z;
+                state.gameCameraValid = true;
+            }
+            state.presenceCount = presenceMembers != null ? presenceMembers.Count : 0;
             return state;
         }
 
@@ -571,6 +797,7 @@ namespace TwilightStudio.CreatorStudio
                     presenceMembers = command.presence != null
                         ? new List<PresenceMember>(command.presence)
                         : new List<PresenceMember>();
+                    if (presenceMembers.Count > 0) EnsurePresenceOverlay();
                     SceneView.RepaintAll();
                     return Result(true, action, "Presence updated for " + presenceMembers.Count + " member(s).");
 
@@ -583,6 +810,13 @@ namespace TwilightStudio.CreatorStudio
                 case "clear_compile_messages":
                     ClearCompileMessages();
                     return Result(true, action, "Compile messages cleared.");
+
+                case "clear_console":
+                    lock (consoleLock)
+                    {
+                        consoleEntries.Clear();
+                    }
+                    return Result(true, action, "Unity console buffer cleared.");
 
                 case "play":
                     EditorApplication.isPlaying = true;

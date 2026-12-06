@@ -105,13 +105,14 @@ function claudeRunning() {
   }
 }
 
-function serverEntries({ appRoot, dataDir, port, tokenFile, projectId, root }) {
+function serverEntries({ appRoot, dataDir, port, tokenFile, projectId, root, trusted = true, unityPort = null, runner = "" }) {
   const node = process.execPath;
   const shared = {
     ELECTRON_RUN_AS_NODE: "1",
     TWIX_BRIDGE_URL: `http://127.0.0.1:${port}`,
     TWIX_BRIDGE_TOKEN_FILE: tokenFile,
     TWIX_DATA_DIR: dataDir,
+    ...(runner ? { TWIX_CODING_RUNNER: runner } : {}),
   };
   return {
     "creator-studio": {
@@ -121,7 +122,9 @@ function serverEntries({ appRoot, dataDir, port, tokenFile, projectId, root }) {
         ...shared,
         TWIX_CODING_ROOT: root,
         TWIX_APP_ROOT: appRoot,
-        TWIX_CODING_TRUSTED: "1",
+        TWIX_CODING_TRUSTED: trusted ? "1" : "0",
+        TWIX_CODING_PROJECT_ID: projectId || "",
+        ...(unityPort ? { TWIX_UNITY_BRIDGE_PORT: String(unityPort) } : {}),
       },
     },
     "creator-studio-3d": {
@@ -211,7 +214,7 @@ export function mcpLinkStatus({ appRoot, dataDir, port, tokenFile, projectId }) 
       configPath: claudeDesktopConfig,
       linked: Boolean(desktopJson?.mcpServers?.["creator-studio"]),
       running: claudeRunning(),
-      installed: Boolean(claudeDesktopConfig),
+      installed: Boolean(claudeDesktopConfig) && exists(path.dirname(claudeDesktopConfig)),
     },
     claudeCode: {
       configPath: claudeCodeConfig,
@@ -232,10 +235,30 @@ export function mcpLinkStatus({ appRoot, dataDir, port, tokenFile, projectId }) 
 }
 
 export async function linkMcpTarget(target, options) {
-  const entries = serverEntries(options);
+  const entries = serverEntries({ ...options, runner: options?.runner || target });
+  if (target === "opencode") {
+    if (!options?.root) throw new Error("OpenCode linking needs the workspace root.");
+    const configPath = path.join(options.root, "opencode.json");
+    const current = readJson(configPath, {}) || {};
+    const toOpencode = (entry) => ({
+      type: "local",
+      command: [entry.command, ...(entry.args || [])],
+      environment: { ...(entry.env || {}) },
+      enabled: true,
+    });
+    const mcp = {
+      ...(current.mcp || {}),
+      "creator-studio": toOpencode(entries["creator-studio"]),
+      "creator-studio-3d": toOpencode(entries["creator-studio-3d"]),
+    };
+    await writeJson(configPath, { $schema: "https://opencode.ai/config.json", ...current, mcp });
+    return { ok: true, target, configPath, servers: Object.keys(mcp) };
+  }
   if (target === "claude-desktop") {
     const config = findClaudeDesktopConfig();
-    if (!config) throw new Error("Claude Desktop config folder was not found. Open Claude Desktop once, then retry.");
+    if (!config || !exists(path.dirname(config))) {
+      throw new Error("Claude Desktop is not installed on this PC. Use Claude Code instead.");
+    }
     const current = readJson(config, {}) || {};
     current.mcpServers = { ...(current.mcpServers || {}), ...entries };
     await writeJson(config, current);
@@ -251,7 +274,7 @@ export async function linkMcpTarget(target, options) {
       for (const [name, entry] of Object.entries(entries)) {
         const result = spawnSync(
           cli,
-          ["mcp", "add-json", name, JSON.stringify(entry), "-s", "user"],
+          ["mcp", "add-json", name, JSON.stringify({ type: "stdio", ...entry }), "-s", "user"],
           { encoding: "utf8", windowsHide: true, timeout: 20000, env: { ...process.env, NO_COLOR: "1" } },
         );
         if (result.status === 0) added += 1;
@@ -261,7 +284,10 @@ export async function linkMcpTarget(target, options) {
       }
     }
     const current = readJson(config, {}) || {};
-    current.mcpServers = { ...(current.mcpServers || {}), ...entries };
+    const typed = Object.fromEntries(
+      Object.entries(entries).map(([name, entry]) => [name, { type: "stdio", ...entry }]),
+    );
+    current.mcpServers = { ...(current.mcpServers || {}), ...typed };
     await writeJson(config, current);
     return { ok: true, target, configPath: config, servers: Object.keys(entries) };
   }

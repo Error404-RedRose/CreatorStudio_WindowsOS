@@ -487,6 +487,25 @@ export const codingTools = [
     },
   },
   {
+    name: "session_new",
+    description:
+      "Start a fresh Creator Studio AI Programming Engine session for the active coding project. Use this when the user asks for a new session, or when the console/CLI session and the right-side AI panel session no longer match. The panel is reset to an empty conversation and receives the new OpenCode session ID.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Optional title for the new session." },
+        reason: { type: "string", description: "Why a fresh session is needed (for the activity panel)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "session_status",
+    description:
+      "Read the Creator Studio AI Programming Engine's saved session ID and workspace for this coding project. Use it before starting a fresh session when you need to confirm whether the console and panel are sharing the same session.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
     name: "reference_search",
     description:
       "Search the user's indexed Reference Library: saved local folders, saved links and the text learned from them. Use this before assuming there is no local documentation for an API, engine or asset.",
@@ -793,5 +812,199 @@ export const codingTools = [
       required: ["owner", "repo", "title", "head", "base"],
       additionalProperties: false,
     },
+  },
+  {
+    name: "blender_status",
+    description:
+      "Check whether a Blender window is open and reachable, and what it contains (scene, object count, .blend path, " +
+      "Creator Studio handoff readiness). Call this first for any 3D-modelling request: when Blender is open, prefer " +
+      "modelling in Blender over the Creator Studio 3D editor, then publish the result back with blender_publish. " +
+      "When it is not open, continue in Creator Studio with creator_scene_tool.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "blender_open",
+    description:
+      "Open a .blend file in the running Blender window (or report the current one). Use it when the user names a " +
+      "scene file, or to start a clean modelling session.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Absolute path to a .blend file." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "blender_python",
+    description:
+      "Run Python (bpy) inside Blender's main thread. This is the full modelling engine: bmesh geometry, booleans, " +
+      "bevels, subdivision, UV unwrap, PBR materials and shader nodes, armatures, weight paint, animation, cameras and " +
+      "renders. Units are metres, Z up. Print a short summary; the last expression is returned. " +
+      "MODELLING METHOD (use it, do not stack operators): " +
+      "1) Build each part as explicit mesh data and join it: bmesh.ops.create_cube/create_cone/create_uvsphere/create_icosphere, " +
+      "or mesh.from_pydata(verts, [], faces) for a custom profile, then bmesh.ops.spin for lathed/turned forms, " +
+      "bmesh.ops.extrude_face_region + translate for prisms, and a chain of edges + bmesh.ops.spin/skin for tubes. " +
+      "2) Give the part its silhouette and proportions first, details last. Use loop cuts, insets, bevels " +
+      "(bmesh.ops.bevel with segments) and subdivision_surface; shade_smooth with auto-smooth for rounded forms. " +
+      "3) Real dimensions in metres: chair seat 0.45, dining table 0.75, mug 0.09 x 0.10, sword 1.0-1.2, human 1.75. " +
+      "4) Finish: recalc_face_normals, merge by distance, one material per real material (Principled BSDF), " +
+      "Smart UV Project, then a viewport screenshot to check the silhouette before you answer. " +
+      "5) Never finish an asset as loose overlapping primitives: join parts into one named object per real object, " +
+      "and apply modifiers before exporting. Use this for anything beyond a blockout, and verify with a screenshot " +
+      "(bpy.ops.render.opengl).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        code: { type: "string", description: "Python source to execute inside Blender." },
+      },
+      required: ["code"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "blender_model",
+    description:
+      "Build one clean primitive asset in Blender at a given size and position (box, sphere, cylinder, cone, torus, " +
+      "plane, or text), with an optional Principled material colour. Blockout helper only: refine with blender_python " +
+      "(bevels, subdivision, joins, UVs) before calling an asset finished. Coordinates are metres, Z up, origin at the " +
+      "object's centre.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: {
+          type: "string",
+          enum: ["box", "sphere", "cylinder", "cone", "torus", "plane", "text"],
+          description: "Primitive to create.",
+        },
+        name: { type: "string", description: "Object name (default: the primitive kind)." },
+        size: { type: "number", description: "Bounding size in metres (default 1)." },
+        height: { type: "number", description: "Cylinder/cone height in metres (default: size)." },
+        x: { type: "number" },
+        y: { type: "number" },
+        z: { type: "number" },
+        color: {
+          type: "string",
+          description: "Optional base colour as #rrggbb.",
+        },
+        text: { type: "string", description: "Text body when kind is 'text'." },
+      },
+      required: ["kind"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "blender_publish",
+    description:
+      "Export the Blender scene (or selection) as GLB with a manifest and publish it into the open Creator Studio " +
+      "project's assets folder, so it appears with the project's 3D assets. Pass unity=true to also write a " +
+      "Unity-ready FBX into the Unity Assets folder in the same call. This is the Blender -> Creator Studio handoff; " +
+      "use it when the model should become a Creator Studio 3D asset.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Asset name without extension (default: the .blend file name)." },
+        selectionOnly: { type: "boolean", description: "Publish only selected objects (default false = all meshes)." },
+        unity: { type: "boolean", description: "Also export a Unity-ready FBX (default false)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "blender_to_unity",
+    description:
+      "Export a Unity-ready FBX straight from the open Blender scene into the Unity project's Assets/Models/Blender " +
+      "folder (FBX_SCALE_ALL, -Z forward / Y up, modifiers applied, textures embedded). Use this when the model should " +
+      "go to Unity rather than (or as well as) Creator Studio.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Asset name without extension (default: the .blend file name)." },
+        selectionOnly: { type: "boolean", description: "Export only selected objects (default false = all meshes)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "agent_status",
+    description:
+      "List every other live AI agent in this workspace (AI Coding Engine, console OpenCode/Claude sessions, 3D assistant and MCP workers): " +
+      "their current tool and task, the files they touched or claim, notes they posted and the linked chat sessions. " +
+      "Call it before a large edit, before touching a file another session may own, or when the user asks what the other agents are doing.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        freshMinutes: { type: "number", description: "How recent a heartbeat must be to count as live (default 12)." },
+        query: { type: "string", description: "Optional topic to match linked conversation history." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "agent_note",
+    description:
+      "Post a short note the other Creator Studio agents can read (handoff, warning, decision, result). Use it when you start or finish a shared file, " +
+      "change a convention, or need another session to stop touching something. Set to to address one agent id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: { type: "string", description: "What the other agents must know." },
+        topic: { type: "string", description: "handoff | warning | decision | result | info (default info)." },
+        to: { type: "string", description: "Optional agent id or session id to address." },
+        paths: { type: "array", items: { type: "string" }, description: "Related workspace paths." },
+      },
+      required: ["text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "agent_claim",
+    description:
+      "Claim workspace paths while you edit them so other live agents avoid the same file, or release the claims when finished. " +
+      "Claims expire after 20 minutes. Use it before a multi-step edit of a file another session also touched.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        paths: { type: "array", items: { type: "string" }, description: "Workspace-relative paths." },
+        release: { type: "boolean", description: "Release the claims instead of taking them (default false)." },
+      },
+      required: ["paths"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "agent_recall",
+    description:
+      "Search the linked conversation history of every indexed session in this project: OpenCode panels, console OpenCode sessions, Claude CLI sessions " +
+      "and sessions published by other agents. Use it when earlier chat context could change a decision (architecture, naming, a bug already discussed, " +
+      "a file another session created). Returns matching excerpts with session ids; open one with agent_session.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Topic, symbol or file path to look for." },
+        limit: { type: "number", description: "Maximum sessions to return (default 5)." },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "agent_session",
+    description:
+      "Read the full indexed transcript of one linked session by id (from agent_status or agent_recall).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Session id, for example coding-panel:ses_... or claude:<id>." },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "agent_sync",
+    description:
+      "Refresh the linked session index now from the live OpenCode servers and the Claude CLI history, then report how many sessions were imported.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
 ];

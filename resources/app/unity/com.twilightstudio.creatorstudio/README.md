@@ -36,6 +36,8 @@ below.
 - `GET /ping` — project root, project name, Unity version, scene, bridge port.
 - `GET /state` — project/scene state, compile messages, and the active scene
   hierarchy with component names.
+- `GET /console?limit=80` — recent Unity console entries (`type`, `message`,
+  `stackTrace`, `at`), used by the app's console sync.
 - `POST /command` — JSON `{ "action": "...", "path": "..." }`.
 
 Supported actions include `refresh`, `compile`, `clear_compile_messages`,
@@ -46,6 +48,32 @@ Supported actions include `refresh`, `compile`, `clear_compile_messages`,
 `add_component`, `remove_component`, `set_component_enabled`,
 `set_property`, `set_material_property`, `apply_material`,
 `create_material`, `set_setting`, `save_scene` and `open_scene`.
+
+## Live session presence
+
+`POST /command` with `{ "action": "set_presence", "presence": [...] }` places
+Halo-style name orbs in the editor. Each member entry carries `name`, `color`,
+`position` (their head position), and an optional `height`:
+
+```json
+{
+  "action": "set_presence",
+  "presence": [
+    { "name": "KittyFangs.exe", "color": "#7df9ff", "position": { "x": 1, "y": 1.7, "z": 4 }, "height": 0.62 }
+  ]
+}
+```
+
+The Scene view draws a glowing orb with an orbiting ring, a tether line down to
+the reported head position, and the member's Creator Studio name above it. The
+orb is drawn through geometry (`Handles.zTest = Always`) so it reads like a
+forge-mode player tag. While the synced project is playing, the same orb and
+name are drawn over the Game view camera by `CreatorStudioPresenceOverlay`.
+
+`GET /state` reports `cameraX/Y/Z` (Scene view camera), `gameCameraX/Y/Z` with
+`gameCameraValid` (Camera.main, used while playing) and `presenceCount`, so the
+app can report each member's head position whether they are editing or running
+the project.
 
 ## Notes
 

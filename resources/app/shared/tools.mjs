@@ -837,6 +837,123 @@ export const tools = [
     },
   },
   {
+    name: "mesh_build",
+    category: "modeling",
+    mutating: true,
+    description:
+      "Author a REAL custom surface from an ordered stack of modelling ops — this is the professional path, use it for anything the presets cannot express. " +
+      "Coordinates are metres and Z-up (x = width, y = depth, z = height), the same numbers the editor shows; the finished object is stood on z=0 unless ground=false. " +
+      "Each generator pushes one part onto the stack; each modifier changes the part on top; 'merge' welds everything into one surface. " +
+      "Generators: box {size:[x,y,z], bevel, bevelSegments}, sphere {radius}, cylinder {radius, radiusTop, height}, cone {radius, height}, torus {radius, tube}, " +
+      "lathe {profile:[{z,r},...]} (revolve a side profile — cups, bowls, vases, columns, helmets), " +
+      "loft {sections:[{z, rx, ry, x, y, shape},...]} (stacked rings through a body — torsos, limbs, hulls, bottle shapes), " +
+      "sweep {path:[[x,y,z],...], radius, radial, tubular, flat} (a tube along a 3D curve — handles, pipes, cables, tentacles, straps), " +
+      "extrude {profile:[[x,y],...], depth, holes:[[[x,y],...]]} (a 2D outline pushed up — plates, brackets, blades, custom footprints), " +
+      "poly {points:[[x,y,z],...], faces:[[i,j,k],...]} (exact topology you design yourself). " +
+      "Modifiers: transform/move/rotate/scale {position, rotation(deg), scale, pivot}, taper {axis, fromScale, toScale}, twist {axis, angle}, " +
+      "mirror {axis} (duplicates and welds across the plane — build half a body, mirror it), array {count, offset, rotation, scaleStep} (rows, slats, spokes, teeth), " +
+      "subdivide {iterations} (adds smooth resolution), smooth {iterations, strength} (relaxes the surface into an organic form), shell {thickness} (gives an open surface real thickness — cups, armour, roofs), " +
+      "weld {tolerance}, flip, merge. " +
+      "The result reports vertices, triangles, exact bounds, watertight/boundary edges and warnings, so you can inspect it and rebuild anything that is wrong. " +
+      "Examples: mug = [{op:'lathe',profile:[{z:0,r:0.04},{z:0.005,r:0.042},{z:0.10,r:0.042},{z:0.105,r:0.04}],cap:true},{op:'shell',thickness:0.004},{op:'sweep',path:[[0.045,0,0.03],[0.075,0,0.05],[0.045,0,0.08]],radius:0.008},{op:'merge',tolerance:0.0005}]. " +
+      "Chair = box seat + 4 box legs + box backrest + bevel + merge. Sword = extrude blade profile + box guard + cylinder grip + merge.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        ops: {
+          type: "array",
+          minItems: 1,
+          description: "Ordered modelling ops, executed top to bottom.",
+          items: {
+            type: "object",
+            additionalProperties: true,
+            properties: {
+              op: {
+                type: "string",
+                enum: [
+                  "box",
+                  "sphere",
+                  "cylinder",
+                  "cone",
+                  "torus",
+                  "lathe",
+                  "loft",
+                  "sweep",
+                  "extrude",
+                  "poly",
+                  "transform",
+                  "move",
+                  "rotate",
+                  "scale",
+                  "taper",
+                  "twist",
+                  "mirror",
+                  "array",
+                  "subdivide",
+                  "smooth",
+                  "shell",
+                  "solidify",
+                  "weld",
+                  "flip",
+                  "merge",
+                  "union",
+                ],
+              },
+            },
+            required: ["op"],
+          },
+        },
+        color: color,
+        roughness: { type: "number" },
+        metallic: { type: "number" },
+        ground: { type: "boolean", description: "Drop the result onto z=0 (default true)." },
+        uvTile: { type: "number", description: "Metres per texture tile when UVs must be generated (default 1)." },
+        position: vec3,
+        rotation: vec3,
+        parentId: { type: "string" },
+      },
+      required: ["name", "ops"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "mesh_from_vertices",
+    category: "modeling",
+    mutating: true,
+    description:
+      "Build a mesh from exact vertex and face data — the escape hatch when a shape must be authored node by node. " +
+      "vertices: [[x,y,z], ...] in metres, Z-up. faces: [[i,j,k], ...] with 0-based vertex indices; n-gons are fanned automatically. " +
+      "Faces must be wound counter-clockwise seen from outside, or the surface renders inside out (the tool detects a fully inverted mesh and fixes it, and reports open edges). " +
+      "Optional uvs: a flat array [u0,v0,u1,v1,...] matching the vertex order. Use mesh_build instead when a generator + modifiers can produce the same shape with less data.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        vertices: {
+          type: "array",
+          description: "[[x, y, z], ...] vertex positions in metres.",
+          items: { type: "array", items: { type: "number" } },
+        },
+        faces: {
+          type: "array",
+          description: "[[i, j, k], ...] 0-based vertex indices per face.",
+          items: { type: "array", items: { type: "number" } },
+        },
+        uvs: { type: "array", items: { type: "number" }, description: "Flat [u0,v0,u1,v1,...] list per vertex." },
+        color: color,
+        roughness: { type: "number" },
+        metallic: { type: "number" },
+        ground: { type: "boolean" },
+        position: vec3,
+        rotation: vec3,
+        parentId: { type: "string" },
+      },
+      required: ["name", "vertices", "faces"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "object_update",
     category: "scene",
     mutating: true,

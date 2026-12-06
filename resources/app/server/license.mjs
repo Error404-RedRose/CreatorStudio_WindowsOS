@@ -305,6 +305,11 @@ export function createLicenseService({ dataDir, documentsDir }) {
       expiresAt: expiry.expiresAt,
       daysLeft: expiry.daysLeft,
       status: record.status || "active",
+      // The Discord account this key was issued to. The bot writes these when a
+      // member verifies, so the app can show who the activation belongs to.
+      discordUsername: record.discord_username || "",
+      discordId: record.discord_id ? String(record.discord_id) : "",
+      source: record.source || "",
     };
   }
 

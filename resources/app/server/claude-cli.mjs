@@ -253,7 +253,7 @@ export function runClaudeProcess({ cli, args, env, cwd, timeoutMs = 30 * 60 * 10
  * Build the `--mcp-config` payload that gives claude.exe the Creator Studio
  * coding tool surface (coding_*, creator_*, github_*, reference_*).
  */
-export function codingMcpConfig({ appRoot, dataDir, port, token, tokenFile, root, trusted, unityPort }) {
+export function codingMcpConfig({ appRoot, dataDir, port, token, tokenFile, root, trusted, unityPort, projectId, sessionId, runner = "claude" }) {
   const entry = {
     command: process.execPath,
     args: [path.join(appRoot, "server", "coding-mcp.mjs")],
@@ -262,6 +262,9 @@ export function codingMcpConfig({ appRoot, dataDir, port, token, tokenFile, root
       TWIX_CODING_ROOT: root,
       TWIX_APP_ROOT: appRoot,
       TWIX_CODING_TRUSTED: trusted ? "1" : "0",
+      ...(projectId ? { TWIX_CODING_PROJECT_ID: String(projectId) } : {}),
+      ...(sessionId ? { TWIX_CODING_SESSION_ID: String(sessionId) } : {}),
+      ...(runner ? { TWIX_CODING_RUNNER: String(runner) } : {}),
       TWIX_BRIDGE_URL: `http://127.0.0.1:${port}`,
       ...(token ? { TWIX_BRIDGE_TOKEN: token } : tokenFile ? { TWIX_BRIDGE_TOKEN_FILE: tokenFile } : {}),
       TWIX_DATA_DIR: dataDir,

@@ -137,7 +137,10 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
     createdAt: room.createdAt,
     updatedAt: room.updatedAt,
     members: room.members || [],
+    requests: (room.requests || []).map((item) => ({ username: item.username, at: item.at, projectName: item.projectName || "" })),
     checkpoints: (room.checkpoints || []).map((cp) => ({ id: cp.id, label: cp.label, at: cp.at, username: cp.username, files: cp.files, bytes: cp.bytes })),
+    notebook: room.notebook || { text: "", updatedAt: null, author: "" },
+    logs: (room.logs || []).slice(-200),
     events: (room.events || []).slice(-40),
     manifest: {
       generatedAt: room.manifest?.generatedAt,
@@ -218,25 +221,39 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
     }
   }
 
-  async function attachBridge(root, room) {
+  async function ensureBridgePackage(root) {
     const source = path.join(appRoot, "unity", "com.twilightstudio.creatorstudio");
-    if (fssync.existsSync(source)) {
-      const target = path.join(root, "Packages", "com.twilightstudio.creatorstudio");
-      if (!fssync.existsSync(target)) {
-        await fs.cp(source, target, { recursive: true }).catch(() => null);
-      }
-      const manifestPath = path.join(root, "Packages", "manifest.json");
-      let manifest = {};
+    if (!fssync.existsSync(source)) return;
+    const target = path.join(root, "Packages", "com.twilightstudio.creatorstudio");
+    const readVersion = async (folder) => {
       try {
-        manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+        return String(JSON.parse(await fs.readFile(path.join(folder, "package.json"), "utf8")).version || "");
       } catch {
-        manifest = {};
+        return "";
       }
-      manifest.dependencies = manifest.dependencies || {};
-      manifest.dependencies["com.twilightstudio.creatorstudio"] = "file:com.twilightstudio.creatorstudio";
-      await fs.mkdir(path.dirname(manifestPath), { recursive: true });
-      await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
+    };
+    const sourceVersion = await readVersion(source);
+    const targetVersion = fssync.existsSync(target) ? await readVersion(target) : "";
+    if (!fssync.existsSync(target) || (sourceVersion && sourceVersion !== targetVersion)) {
+      await fs.cp(source, target, { recursive: true, force: true }).catch(() => null);
     }
+    const manifestPath = path.join(root, "Packages", "manifest.json");
+    let manifest = {};
+    try {
+      manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+    } catch {
+      manifest = {};
+    }
+    manifest.dependencies = manifest.dependencies || {};
+    const desired = "file:com.twilightstudio.creatorstudio";
+    if (manifest.dependencies["com.twilightstudio.creatorstudio"] === desired) return;
+    manifest.dependencies["com.twilightstudio.creatorstudio"] = desired;
+    await fs.mkdir(path.dirname(manifestPath), { recursive: true });
+    await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
+  }
+
+  async function attachBridge(root, room) {
+    await ensureBridgePackage(root);
     await fs.writeFile(
       path.join(root, "CreatorStudioCollab.json"),
       JSON.stringify(
@@ -247,7 +264,7 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
           roomName: room.name,
           host: room.host,
           bridgePackage: "com.twilightstudio.creatorstudio",
-          bridgeVersion: "0.2.2",
+          bridgeVersion: "0.3.0",
           note: "Open Unity once so the bridge package registers. The host shares project files over the LAN collaboration port.",
           createdAt: new Date().toISOString(),
         },
@@ -275,6 +292,8 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
       manifest: null,
       members: [{ username: String(host || "Host"), role: "host", status: "ready", progress: 100, projectName: path.basename(root), lastSeen: now }],
       checkpoints: [],
+      notebook: { text: "", updatedAt: now, author: String(host || "Host") },
+      logs: [],
       events: [{ at: now, text: "Room created for " + path.basename(root), severity: "success" }],
     };
     await attachBridge(room.root, room);
@@ -289,6 +308,7 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
 
   async function refreshRoom(id, token) {
     const room = await requireRoom(id, token);
+    await ensureBridgePackage(room.root).catch(() => null);
     const scan = await scanProject(room.root);
     const previous = room.manifest;
     const diff = previous ? diffManifests(scan, previous) : { different: 0 };
@@ -302,19 +322,84 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
     return { room: publicRoom(room), diff };
   }
 
+  /* A closed session parks newcomers in `requests` until the host approves.
+   * Open-house sessions admit immediately. The host applet watches this list,
+   * plays the join chime and can accept or deny from the member wing. */
   async function joinRoom({ id, token, username, projectName = "" }) {
     const room = await requireRoom(id, token);
     const name = String(username || "Member").slice(0, 40);
+    const now = new Date().toISOString();
     const member = (room.members || []).find((item) => item.username === name);
+    let dirty = false;
     if (member) {
-      member.lastSeen = new Date().toISOString();
-      if (projectName) member.projectName = String(projectName).slice(0, 120);
+      // A live-sync poll re-runs this every few seconds, so never reset the
+      // status or progress of somebody who is already synced.
+      member.lastSeen = now;
+      if (projectName && member.projectName !== String(projectName).slice(0, 120)) {
+        member.projectName = String(projectName).slice(0, 120);
+      }
+      room.requests = (room.requests || []).filter((item) => item.username !== name);
+      dirty = true;
+    } else if (!room.openHouse) {
+      if ((room.denied || {})[name]) {
+        // A denial must stick until the host changes their mind; otherwise the
+        // joiner's approval poll would re-add the same request every few seconds.
+        throw new Error("The host declined this join request.");
+      }
+      const pending = (room.requests || []).find((item) => item.username === name);
+      if (pending) {
+        pending.at = now;
+        pending.projectName = String(projectName || "", ).slice(0, 120);
+      } else {
+        room.requests = [
+          ...(room.requests || []),
+          { username: name, at: now, projectName: String(projectName || "").slice(0, 120) },
+        ];
+        addEvent(room, name + " is asking to join. Waiting for the host.", "warning");
+      }
+      room.updatedAt = now;
+      await save();
+      return { room: publicRoom(room), manifest: room.manifest, pending: true };
     } else {
-      room.members = [...(room.members || []), { username: name, role: "streamer", status: "downloading", progress: 0, projectName: String(projectName || "").slice(0, 120), lastSeen: new Date().toISOString() }];
+      room.members = [...(room.members || []), { username: name, role: "streamer", status: "downloading", progress: 0, projectName: String(projectName || "").slice(0, 120), lastSeen: now }];
       addEvent(room, name + " joined the room.", "success");
+      dirty = true;
     }
+    if (dirty) {
+      room.updatedAt = now;
+      await save();
+    }
+    return { room: publicRoom(room), manifest: room.manifest, pending: false };
+  }
+
+  async function approveMember({ id, token, username }) {
+    const room = await requireRoom(id, token);
+    const name = String(username || "").trim();
+    if (!name) throw new Error("Choose the member to admit.");
+    const now = new Date().toISOString();
+    room.requests = (room.requests || []).filter((item) => item.username !== name);
+    if (room.denied) delete room.denied[name];
+    if (!(room.members || []).some((item) => item.username === name)) {
+      room.members = [
+        ...(room.members || []),
+        { username: name, role: "streamer", status: "downloading", progress: 0, lastSeen: now },
+      ];
+    }
+    addEvent(room, name + " was admitted by the host.", "success");
+    room.updatedAt = now;
     await save();
-    return { room: publicRoom(room), manifest: room.manifest };
+    return publicRoom(room);
+  }
+
+  async function denyMember({ id, token, username }) {
+    const room = await requireRoom(id, token);
+    const name = String(username || "").trim();
+    room.requests = (room.requests || []).filter((item) => item.username !== name);
+    room.denied = { ...(room.denied || {}), [name]: new Date().toISOString() };
+    addEvent(room, name + " was denied by the host.", "warning");
+    room.updatedAt = new Date().toISOString();
+    await save();
+    return publicRoom(room);
   }
 
   async function setMember({ id, token, username, status, progress, projectName, camera }) {
@@ -333,9 +418,67 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
       };
     }
     member.lastSeen = new Date().toISOString();
-    room.updatedAt = new Date().toISOString();
-    await save();
+    room.updatedAt = member.lastSeen;
+    /* Camera-only presence updates arrive every couple of seconds; keep them in
+     * memory but do not rewrite rooms.json (which carries the whole manifest). */
+    const presenceOnly = camera && status === undefined && progress === undefined && projectName === undefined;
+    if (!presenceOnly) await save();
     return publicRoom(room);
+  }
+
+  /* Shared notepad: one synced document per session. Saves are last-write-wins
+   * and every save is stamped with the author so the app can show who typed. */
+  async function saveNotebook({ id, token, text, author }) {
+    const room = await requireRoom(id, token);
+    if (!room.notebook) room.notebook = { text: "", updatedAt: null, author: "" };
+    const value = String(text ?? "").slice(0, 200000);
+    if ((room.notebook?.text || "") === value) return room.notebook;
+    room.notebook = { text: value, updatedAt: new Date().toISOString(), author: String(author || room.host) };
+    room.updatedAt = room.notebook.updatedAt;
+    await save();
+    return room.notebook;
+  }
+
+  /* Unity console sync: every member forwards the log lines their editor just
+   * produced. Lines are de-duplicated by level + message so re-polling the same
+   * compile messages does not flood the session. */
+  async function pushConsole({ id, token, entries, author }) {
+    const room = await requireRoom(id, token);
+    const incoming = Array.isArray(entries) ? entries.slice(0, 60) : [];
+    const seen = new Set((room.logs || []).map((entry) => entry.hash));
+    const name = String(author || room.host).slice(0, 40);
+    let added = 0;
+    for (const item of incoming) {
+      const message = String(item?.message ?? "").replace(/\s+$/, "").slice(0, 4000);
+      if (!message) continue;
+      const level = String(item?.level || "info").toLowerCase();
+      const hash = crypto.createHash("sha1").update(level + "|" + message).digest("hex").slice(0, 16);
+      if (seen.has(hash)) continue;
+      seen.add(hash);
+      room.logs = [
+        ...(room.logs || []),
+        {
+          hash,
+          at: item?.at || new Date().toISOString(),
+          level,
+          message,
+          author: name,
+        },
+      ].slice(-400);
+      added += 1;
+    }
+    if (added) {
+      room.updatedAt = new Date().toISOString();
+      await save();
+    }
+    return { added, logs: (room.logs || []).slice(-200) };
+  }
+
+  async function clearConsole({ id, token }) {
+    const room = await requireRoom(id, token);
+    room.logs = [];
+    await save();
+    return { ok: true };
   }
 
   async function createCheckpoint({ id, token, label, username }) {
@@ -574,6 +717,45 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
     }
   });
 
+  remoteRouter.post("/notebook", async (req, res) => {
+    try {
+      const body = req.body || {};
+      const notebook = await saveNotebook({
+        id: String(body.roomId || ""),
+        token: String(body.token || ""),
+        text: body.text,
+        author: body.author || body.username,
+      });
+      res.json({ ok: true, notebook });
+    } catch (error) {
+      res.status(400).json({ error: error.message });
+    }
+  });
+
+  remoteRouter.post("/console", async (req, res) => {
+    try {
+      const body = req.body || {};
+      const result = await pushConsole({
+        id: String(body.roomId || ""),
+        token: String(body.token || ""),
+        entries: body.entries,
+        author: body.author || body.username,
+      });
+      res.json({ ok: true, ...result });
+    } catch (error) {
+      res.status(400).json({ error: error.message });
+    }
+  });
+
+  remoteRouter.get("/console", async (req, res) => {
+    try {
+      const room = await requireRoom(String(req.query.roomId || ""), tokenOf(req));
+      res.json({ ok: true, logs: (room.logs || []).slice(-200) });
+    } catch (error) {
+      res.status(400).json({ error: error.message });
+    }
+  });
+
   remoteRouter.post("/checkpoint", async (req, res) => {
     try {
       const body = req.body || {};
@@ -596,6 +778,34 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
         id: String(body.roomId || ""),
         token: String(body.token || ""),
         checkpointId: String(body.checkpointId || ""),
+        username: body.username,
+      });
+      res.json({ ok: true, room });
+    } catch (error) {
+      res.status(400).json({ error: error.message });
+    }
+  });
+
+  remoteRouter.post("/approve", async (req, res) => {
+    try {
+      const body = req.body || {};
+      const room = await approveMember({
+        id: String(body.roomId || ""),
+        token: String(body.token || ""),
+        username: body.username,
+      });
+      res.json({ ok: true, room });
+    } catch (error) {
+      res.status(400).json({ error: error.message });
+    }
+  });
+
+  remoteRouter.post("/deny", async (req, res) => {
+    try {
+      const body = req.body || {};
+      const room = await denyMember({
+        id: String(body.roomId || ""),
+        token: String(body.token || ""),
         username: body.username,
       });
       res.json({ ok: true, room });
@@ -672,6 +882,34 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
     }
   });
 
+  router.post("/approve", async (req, res) => {
+    try {
+      const body = req.body || {};
+      const room = await approveMember({
+        id: String(body.roomId || ""),
+        token: String(body.token || ""),
+        username: body.username,
+      });
+      res.json({ ok: true, room });
+    } catch (error) {
+      res.status(400).json({ error: error.message });
+    }
+  });
+
+  router.post("/deny", async (req, res) => {
+    try {
+      const body = req.body || {};
+      const room = await denyMember({
+        id: String(body.roomId || ""),
+        token: String(body.token || ""),
+        username: body.username,
+      });
+      res.json({ ok: true, room });
+    } catch (error) {
+      res.status(400).json({ error: error.message });
+    }
+  });
+
   router.post("/join-remote", async (req, res) => {
     try {
       const body = req.body || {};
@@ -686,7 +924,7 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
       if (!response.ok) throw new Error(data.error || "The host refused the join request.");
       const local = body.root ? await scanProject(String(body.root)) : { files: {} };
       const diff = diffManifests(local, data.manifest);
-      res.json({ ok: true, room: data.room, manifest: data.manifest, diff });
+      res.json({ ok: true, room: data.room, manifest: data.manifest, diff, pending: Boolean(data.pending) });
     } catch (error) {
       res.status(400).json({ error: error.message });
     }
@@ -723,6 +961,48 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
     }
   });
 
+  router.post("/notebook", async (req, res) => {
+    try {
+      const body = req.body || {};
+      const notebook = await saveNotebook({
+        id: String(body.roomId || ""),
+        token: String(body.token || ""),
+        text: body.text,
+        author: body.author || body.username,
+      });
+      res.json({ ok: true, notebook });
+    } catch (error) {
+      res.status(400).json({ error: error.message });
+    }
+  });
+
+  router.post("/console", async (req, res) => {
+    try {
+      const body = req.body || {};
+      const result = await pushConsole({
+        id: String(body.roomId || ""),
+        token: String(body.token || ""),
+        entries: body.entries,
+        author: body.author || body.username,
+      });
+      res.json({ ok: true, ...result });
+    } catch (error) {
+      res.status(400).json({ error: error.message });
+    }
+  });
+
+  router.delete("/console", async (req, res) => {
+    try {
+      const result = await clearConsole({
+        id: String(req.query.roomId || req.body?.roomId || ""),
+        token: tokenOf(req),
+      });
+      res.json(result);
+    } catch (error) {
+      res.status(400).json({ error: error.message });
+    }
+  });
+
   function localAddresses() {
     const interfaces = os.networkInterfaces();
     const out = [];
@@ -740,12 +1020,17 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
     createRoom,
     refreshRoom,
     joinRoom,
+    approveMember,
+    denyMember,
     setMember,
     createCheckpoint,
     rollbackRoom,
     transferHost,
     removeMember,
     removeRoom,
+    saveNotebook,
+    pushConsole,
+    clearConsole,
     localDiff,
     pullFromRemote,
     pushToRemote,

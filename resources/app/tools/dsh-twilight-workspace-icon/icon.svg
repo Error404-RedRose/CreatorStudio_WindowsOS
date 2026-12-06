@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Twilight Studio 3D">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="256" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2a1b45"/>
+      <stop offset="0.55" stop-color="#1b1130"/>
+      <stop offset="1" stop-color="#120b22"/>
+    </linearGradient>
+    <linearGradient id="top" x1="74" y1="60" x2="186" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f0d5ff"/>
+      <stop offset="1" stop-color="#b98bf5"/>
+    </linearGradient>
+    <linearGradient id="left" x1="66" y1="104" x2="128" y2="198" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8a5cf0"/>
+      <stop offset="1" stop-color="#5b34c9"/>
+    </linearGradient>
+    <linearGradient id="right" x1="190" y1="104" x2="128" y2="198" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6d45d8"/>
+      <stop offset="1" stop-color="#43258f"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#tile)"/>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="none" stroke="#ff2fd6" stroke-width="6"/>
+  <path d="M128 46 204 90 128 134 52 90Z" fill="url(#top)" stroke="#ffe6ff" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M52 90 128 134 128 214 52 170Z" fill="url(#left)" stroke="#ffd9f7" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M204 90 204 170 128 214 128 134Z" fill="url(#right)" stroke="#ffd9f7" stroke-width="5" stroke-linejoin="round"/>
+</svg>

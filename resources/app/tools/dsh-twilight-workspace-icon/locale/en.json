@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Twilight workspace icon",
+    "description": "Draws the Twilight Studio 3D app icon on that workspace's sidebar row in place of the shipped folder glyph.",
+    "detail": "docs/DETAIL.md"
+  }
+}

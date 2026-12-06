@@ -1,0 +1,3 @@
+- insert:
+    - id: twilight-workspace-icon
+      name: '@local/twilight-workspace-icon'

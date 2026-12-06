@@ -2,7 +2,7 @@ import express from "express";
 import AdmZip from "adm-zip";
 import { WebSocketServer } from "ws";
 import pty from "@homebridge/node-pty-prebuilt-multiarch";
-import { spawn, exec as execCommand } from "node:child_process";
+import { spawn, exec as execCommand, execFile } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import fs from "node:fs/promises";
@@ -32,10 +32,11 @@ import {
   opencodeProviderIdFor,
 } from "./ai-provider-catalog.mjs";
 import { startClaudeOAuthProxy } from "./claude-oauth-proxy.mjs";
-import { claudeCliInfo } from "./claude-cli.mjs";
+import { claudeCliInfo, codingMcpConfig } from "./claude-cli.mjs";
 import { linkMcpTarget, mcpLinkStatus, unlinkMcpTarget } from "./ai-mcp-link.mjs";
 import { assessCommand } from "../shared/command-safety.mjs";
 import { createGithubIndex } from "./github-index.mjs";
+import { createAgentBus } from "./agent-bus.mjs";
 import {
   isLfsPointer,
   lfsDownloadObject,
@@ -68,6 +69,7 @@ import {
   writeUiSession,
 } from "./art-projects.mjs";
 import { createCollabService } from "./collab.mjs";
+import { createServerControl } from "./server-control.mjs";
 import {
   discoverOpenCodeServices,
   findV1AuthFile,
@@ -155,6 +157,7 @@ const speechService = createSpeechService({
   },
 });
 const collabService = createCollabService({ dataDir: DATA_DIR, appRoot: APP_ROOT, log });
+const serverControl = createServerControl({ dataDir: DATA_DIR, log });
 
 // New projects are created here unless the user changed the folder in Settings.
 const PROJECTS_ROOT =
@@ -375,6 +378,7 @@ app.use((req, res, next) => {
 });
 
 app.use("/api/collab", collabService.router);
+app.use("/api/server", serverControl.router);
 
 const server = createHttpServer(app);
 // A single HTTP server serves both the AI bridge and the local coding shell.
@@ -617,6 +621,18 @@ codingTerminalWss.on("connection", (ws) => {
         ? process.env.COMSPEC || "cmd.exe"
         : process.env.SHELL || "/bin/bash";
       const args = isWindows ? [] : ["-l"];
+      // When this terminal belongs to a Coding workspace, give the shell the
+      // same OpenCode server credentials as the embedded AI panel. The OpenCode
+      // CLI then attaches to the panel server/session instead of starting a
+      // separate backend and history.
+      const share = codingServers.get(String(message.projectId || ""));
+      const openCodeShareEnv = share?.auth
+        ? {
+            OPENCODE_SERVER_USERNAME: share.auth.username,
+            OPENCODE_SERVER_PASSWORD: share.auth.password,
+            OPENCODE_PASSWORD: share.auth.password,
+          }
+        : {};
       try {
         term = pty.spawn(shell, args, {
           name: "xterm-256color",
@@ -625,6 +641,7 @@ codingTerminalWss.on("connection", (ws) => {
           cwd,
           env: {
             ...process.env,
+            ...openCodeShareEnv,
             TERM: "xterm-256color",
             COLORTERM: "truecolor",
           },
@@ -1861,6 +1878,20 @@ function photoInstructions() {
 const ocServers = new Map(); // projectId -> { port, baseUrl, proc, logs, startedAt, sseAbort }
 const codingServers = new Map();
 const lastServerLogs = new Map();
+// OpenCode cannot cancel an MCP tool call once it is in flight: the call runs
+// inside the coding MCP stdio process, which OpenCode does not own. Aborting the
+// session therefore leaves a running build/test alive until it exits on its own
+// and the tool call only settles afterwards. Stop must kill those process trees
+// itself, so the MCP server registers every command it starts here.
+const codingCommandPids = new Map(); // projectId -> Map<pid, { command, at }>
+// Pids terminated by Stop, so the MCP server can report "stopped by the user"
+// instead of an opaque command failure to the model.
+const codingStoppedPids = new Map(); // pid -> at
+// Sessions a panel prompt was sent to. Abort uses this when the renderer has not
+// received the session id yet (a stop pressed during pre-flight research), so a
+// stopped turn can never be delivered to a session the UI cannot name.
+const codingActiveSessions = new Map(); // projectId -> Set<sessionId>
+
 
 /**
  * OpenCode is started with `--port 0`, so its port can change on every launch.
@@ -2073,10 +2104,13 @@ the appropriate \`twix_*\` tool.
 4. **Model like a professional 3D artist.** A finished asset is a continuous vertex-built surface,
    not a pile of cubes, spheres and capsules. Use \`twix_humanoid_create\` for every human character
    (it outputs one smooth lofted body mesh with head, neck, fingers, toes, feet, a skeleton and skin
-   weights). Use \`twix_mesh_create\` for custom loft/revolve/tube surfaces and \`twix_prop_create\`
-   for finished props. Use \`twix_object_create\` primitives only for blockouts, scale references or
-   genuinely hard-surface mechanical parts, and join blockouts into a single mesh before calling the
-   asset finished. Name parts clearly (Body, Lid, Handle Left, Roof, Jacket ...) and keep hierarchy tidy.
+   weights). Use \`twix_mesh_build\` for custom surfaces: it takes an ordered stack of modelling ops
+   (box/lathe/loft/sweep/extrude/poly generators plus transform, taper, twist, mirror, array,
+   subdivide, smooth, shell, weld and merge) in Z-up metres. Use \`twix_mesh_create\` for a quick
+   single-surface loft/revolve/tube and \`twix_prop_create\` for a stock preset. Use
+   \`twix_object_create\` primitives only for blockouts, scale references or genuinely hard-surface
+   mechanical parts, and join blockouts into a single mesh before calling the asset finished. Name
+   parts clearly (Body, Lid, Handle Left, Roof, Jacket ...) and keep hierarchy tidy.
 
 ## Modelling standard (important)
 
@@ -2089,9 +2123,18 @@ the appropriate \`twix_*\` tool.
 - **Humans and creatures:** never assemble a character from primitives. Prefer
   \`twix_ai_model_generate\`, or call \`twix_humanoid_create\` for a fast single-mesh offline body.
   Add clothing with \`twix_garment_create\` (fitted shell) and \`twix_garment_bind\`.
-- **Curved, organic or manufactured props:** use \`twix_mesh_create\` (loft sections, revolve profile
-  or tube sweep) or \`twix_prop_create\` presets. Sections control the silhouette; shape 0 is round and
-  shape 1 is a rounded square. This is the correct way to get smooth, UV-mapped geometry.
+- **Custom props, weapons, furniture and vessels:** plan the parts first (a mug is a body plus a
+  handle, a chair is a seat plus legs plus a back), then build each part with the right generator:
+  lathe for turned round forms, loft for forms whose section changes along their length, sweep for
+  tubes on a curve, extrude for outlines with a depth, beveled box for hard-surface parts. Build one
+  half and mirror it, or array repeated parts, instead of typing each one by hand. Finish with
+  subdivide + smooth for organic forms, or a small bevel for hard surfaces, then merge into one
+  named mesh. A capped lathe is a solid — a hollow cup needs the wall in the profile or a shell op.
+- **Check the surface before you finish:** \`twix_mesh_build\` reports vertices, triangles, exact
+  bounds and open edges. Anything reported as not watertight, inside out or degenerate must be
+  rebuilt or welded, not shipped. Compare a snapshot with the user's reference before you answer.
+- **Sizing:** use real dimensions. A chair seat is 0.45 m high, a dining table 0.75 m, a mug about
+  0.09 x 0.10 m, a sword 1.0-1.2 m, a human 1.75 m. Never scale a whole scene to one arbitrary size.
 - **Hard-surface and architecture:** \`twix_building_create\` parts are acceptable, but join finished
   assemblies with \`twix_object_join\` so the asset is a single mesh with material slots.
 - **Finish every asset:** smooth shading, generated UVs, sensible materials, validation, then export.
@@ -2943,7 +2986,7 @@ async function startOpenCodeUnlocked(projectId, workspace = "prop", force = fals
   }
 
   const logs = [];
-  const auth = { username: "twix", password: randomBytes(18).toString("hex") };
+  const auth = { username: "opencode", password: randomBytes(18).toString("hex") };
   const state = {
     key,
     projectId,
@@ -3107,6 +3150,78 @@ function killPidTree(pid) {
 function killProcessTree(proc) {
   if (!proc || !proc.pid) return;
   killPidTree(proc.pid);
+}
+
+/* ------------------------------------------------------------------ */
+/* Coding turn cancellation                                            */
+/* ------------------------------------------------------------------ */
+
+function registerCodingCommandPid(projectId, pid, command) {
+  const key = String(projectId || "");
+  const number = Number(pid);
+  if (!key || !Number.isFinite(number) || number <= 0) return false;
+  let entry = codingCommandPids.get(key);
+  if (!entry) {
+    entry = new Map();
+    codingCommandPids.set(key, entry);
+  }
+  entry.set(number, { command: String(command || "").slice(0, 300), at: Date.now() });
+  return true;
+}
+
+function releaseCodingCommandPid(projectId, pid) {
+  const entry = codingCommandPids.get(String(projectId || ""));
+  const number = Number(pid);
+  if (!Number.isFinite(number)) return false;
+  if (entry) {
+    entry.delete(number);
+    if (!entry.size) codingCommandPids.delete(String(projectId || ""));
+  }
+  const stopped = codingStoppedPids.has(number);
+  codingStoppedPids.delete(number);
+  return stopped;
+}
+
+/** Kill every command tree the coding agent started for this workspace. */
+function killCodingCommandTrees(projectId) {
+  const key = String(projectId || "");
+  const entry = codingCommandPids.get(key);
+  if (!entry || !entry.size) return [];
+  const killed = [];
+  for (const pid of entry.keys()) {
+    killPidTree(pid);
+    codingStoppedPids.set(pid, Date.now());
+    killed.push(pid);
+  }
+  entry.clear();
+  codingCommandPids.delete(key);
+  // Do not let the bookkeeping grow across a long session.
+  for (const [pid, at] of codingStoppedPids) {
+    if (Date.now() - at > 120000) codingStoppedPids.delete(pid);
+  }
+  if (killed.length) {
+    log("warning", "coding", "stopped commands for a cancelled turn", { projectId: key, pids: killed });
+  }
+  return killed;
+}
+
+function rememberCodingActiveSession(projectId, sessionId) {
+  const key = String(projectId || "");
+  const sid = String(sessionId || "");
+  if (!key || !sid) return;
+  let set = codingActiveSessions.get(key);
+  if (!set) {
+    set = new Set();
+    codingActiveSessions.set(key, set);
+  }
+  set.add(sid);
+  // Sessions survive across prompts; keep the list bounded so a long-lived
+  // workspace does not accumulate ids that would all be aborted on Stop.
+  while (set.size > 20) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
 }
 
 function runCommandCapture(command, timeout = 10000) {
@@ -3624,6 +3739,12 @@ Trusted workspace: **${trusted ? "ON ? full PC access" : "OFF ? workspace read-o
 ## Shared project memory
 
 Call \`coding_learning\` with the user's request before planning a task that continues earlier work. It returns the permanent Global Learning notes, reusable artifacts and indexed reference matches. Claude Code, Hermes and OpenCode all read the same memory, so reuse the conventions and file paths it lists instead of re-deciding them.
+## Multiple agents in this workspace
+
+The AI Coding Engine, console OpenCode and Claude sessions, the 3D assistant and MCP workers can run at the same time. Before a large edit call \`coding_agent_status\` to see what the other live sessions are doing, which files they touched and which files they claim. If another agent claims a file, post \`coding_agent_note\` (topic "handoff") and coordinate instead of editing over it; \`coding_write_file\` also warns you when a claim conflicts. Use \`coding_agent_claim\` for multi-step edits, and \`coding_agent_recall\` to search the linked conversation history of OpenCode, OpenCode console, Claude and published agent sessions before re-deciding something that was already discussed. Only sessions in this workspace are considered relevant; ignore unrelated workspaces.
+## Console + panel session sharing
+
+The Coding console's OpenCode CLI attaches to the same OpenCode server and session as the AI Programming Engine panel. If the panel and console session IDs ever diverge, or the user asks for a fresh start, call \`coding_session_new\` (raw MCP name \`session_new\`) to reset the panel to a new shared session. Use \`coding_session_status\` (raw \`session_status\`) to inspect the panel's saved session id and workspace before deciding.
 ${unitySection}
 ## Creator Studio 3D + Photo framework
 
@@ -3633,8 +3754,13 @@ Creator Studio framework instead of faking it in code:
 
 - Call \`creator_studio_guide\` once to read the modelling standard.
 - \`creator_scene_list\` lists open 3D workspaces; \`creator_scene_tool\` runs any 3D scene tool
-  (\`humanoid_create\`, \`mesh_create\`, \`prop_create\`, \`building_create\`, \`foliage_create\`,
-  \`material_create\`, \`mesh_generate_uv\`, \`scene_validate\`, \`export_scene\`, ...).
+  (\`mesh_build\`, \`mesh_from_vertices\`, \`humanoid_create\`, \`mesh_create\`, \`prop_create\`,
+  \`building_create\`, \`foliage_create\`, \`material_create\`, \`mesh_generate_uv\`,
+  \`scene_validate\`, \`export_scene\`, ...).
+- \`mesh_build\` is the real modelling tool: an ordered op stack (box/lathe/loft/sweep/extrude/poly
+  plus transform, taper, twist, mirror, array, subdivide, smooth, shell, weld, merge) in Z-up metres.
+  Use it instead of stacking primitives, and read the vertices/triangles/bounds/open-edge report it
+  returns before calling an asset finished.
 - Characters must be a single lofted mesh with a skeleton: use \`humanoid_create\`. Never build a
   human from primitive cubes, spheres or capsules.
 - \`creator_3d_export\` exports the scene/selection and copies the GLB/FBX into this workspace
@@ -3682,6 +3808,7 @@ async function writeCodingWorkspace(projectId, dir, trusted, unityPort = null) {
           TWIX_DATA_DIR: DATA_DIR,
           TWIX_RESEARCH_GATE_FILE: path.join(workspace, "research-gate.json"),
           TWIX_CODING_PROJECT_ID: projectId,
+          TWIX_CODING_RUNNER: "opencode",
         },
       },
     },
@@ -3790,7 +3917,10 @@ async function startCodingServerUnlocked(projectId, dir, trusted, force = false,
         entry.trusted === trusted &&
         (entry.unityPort ?? null) === (unityPort ?? null),
     );
-    if (registered) {
+    // OpenCode's CLI always authenticates with the fixed username "opencode".
+    // A server registered by an older build used "twix"; do not adopt it or
+    // the console CLI would fail even though the panel itself still works.
+    if (registered && String(registered.auth?.username || "") === "opencode") {
       const adopted = openCodeStateFromRegistry(registered, { root: dir, trusted, unityPort });
       adopted.channel = "coding";
       codingServers.set(projectId, adopted);
@@ -3802,7 +3932,7 @@ async function startCodingServerUnlocked(projectId, dir, trusted, force = false,
   }
 
   const logs = [];
-  const auth = { username: "twix", password: randomBytes(18).toString("hex") };
+  const auth = { username: "opencode", password: randomBytes(18).toString("hex") };
   const state = {
     key,
     projectId,
@@ -4528,7 +4658,10 @@ app.post("/api/ai-backends/mcp/link", async (req, res) => {
       port: PORT,
       tokenFile: BRIDGE_TOKEN_FILE,
       projectId: String(body.projectId || GLOBAL_PROJECT_ID || ""),
-      root: settings.defaultProjectDir || GLOBAL_PROJECT_ROOT,
+      root: String(body.root || settings.defaultProjectDir || GLOBAL_PROJECT_ROOT),
+      trusted: body.trusted !== false,
+      unityPort: body.unityPort ? Number(body.unityPort) : null,
+      runner: String(body.runner || body.target || "claude-desktop"),
     });
     res.json(result);
   } catch (error) {
@@ -7586,6 +7719,143 @@ app.post("/api/chat/profiles", async (req, res) => {
   }
 });
 
+/* Guild roster: one normalized member list for every applet (Chat, Hub,
+ * Unity). It joins the cloud profiles with live presence so the Unity sync
+ * applet can show the same people the member sees in Chat, and it filters to
+ * the member's own studio ("guild") whenever one is known. */
+const GUILD_MEMBER_WINDOW_MS = 10 * 60 * 1000;
+let guildRosterCache = new Map();
+
+function guildMemberFromProfile(profile, presence, selfKey) {
+  const username = String(profile.u || profile.username || "").trim();
+  if (!username) return null;
+  const key = username.toLowerCase();
+  const live = presence.get(key);
+  return {
+    username,
+    name: String(profile.name || live?.name || username),
+    avatar: String(profile.avatar || ""),
+    studio: String(profile.studio || ""),
+    studioSlug: String(profile.studioSlug || ""),
+    studioRole: String(profile.studioRole || ""),
+    online: Boolean(live?.online),
+    at: Number(live?.at || 0),
+    self: Boolean(selfKey && key === selfKey),
+  };
+}
+
+app.get("/api/chat/members", async (req, res) => {
+  try {
+    const studioKey = String(req.query.studio || "").trim().toLowerCase();
+    const selfName = String(req.query.username || req.query.u || "").trim();
+    const selfKey = selfName.toLowerCase();
+    const cacheKey = studioKey || "all";
+    const cached = guildRosterCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < 8000) {
+      return res.json({ ...cached.data, cached: true });
+    }
+
+    const [profilesData, presenceList] = await Promise.all([
+      chatServerFetch("/api/creator_chat_profiles"),
+      mergedChatPresence(),
+    ]);
+    const presence = new Map();
+    for (const entry of presenceList || []) {
+      const key = String(entry.username || "").toLowerCase();
+      if (key) presence.set(key, entry);
+    }
+    const profiles = chatRecordEntries(profilesData).map((row) => ({ ...row }));
+    let knownStudios = chatStudiosCache.data?.studios || [];
+    if (studioKey && !knownStudios.length) {
+      knownStudios = (await listChatStudios().catch(() => ({ studios: [] }))).studios || [];
+    }
+    const guild =
+      (studioKey && knownStudios.find((entry) =>
+        String(entry.id || "").toLowerCase() === studioKey ||
+        String(entry.slug || "").toLowerCase() === studioKey)) ||
+      null;
+
+    const matchesGuild = (profile) => {
+      if (!studioKey) return true;
+      const profileStudio = String(profile.studio || "").toLowerCase();
+      const profileSlug = String(profile.studioSlug || "").toLowerCase();
+      if (profileStudio === studioKey || (profileSlug && profileSlug === studioKey)) return true;
+      if (guild) {
+        return (
+          profileStudio === String(guild.id || "").toLowerCase() ||
+          (profileSlug && profileSlug === String(guild.slug || "").toLowerCase())
+        );
+      }
+      return false;
+    };
+
+    const seen = new Set();
+    const members = [];
+    for (const profile of profiles) {
+      if (!profile?.u) continue;
+      if (!matchesGuild(profile)) continue;
+      const member = guildMemberFromProfile(profile, presence, selfKey);
+      if (!member) continue;
+      seen.add(member.username.toLowerCase());
+      members.push(member);
+    }
+    // A member who is live but has no cloud profile row yet (fresh install or
+    // a heartbeat from an older build) must still appear, otherwise the roster
+    // looks empty exactly when the applet matters most.
+    for (const entry of presenceList || []) {
+      const key = String(entry.username || "").toLowerCase();
+      if (!key || seen.has(key)) continue;
+      if (studioKey && !guild) continue;
+      // Presence-only identities are live ephemeral sessions. A stale
+      // heartbeat must not become a permanent roster member (old test and
+      // audit sessions used to linger here after they closed).
+      if (!entry.online) continue;
+      members.push({
+        username: entry.username,
+        name: entry.name || entry.username,
+        avatar: "",
+        studio: guild?.id || "",
+        studioSlug: guild?.slug || "",
+        studioRole: "",
+        online: Boolean(entry.online),
+        at: Number(entry.at || 0),
+        self: key === selfKey,
+      });
+    }
+
+    // Keep the roster honest: a heartbeat older than the presence window is
+    // offline even if the stored record still says otherwise.
+    const now = Date.now();
+    for (const member of members) {
+      if (member.online && member.at && now - member.at > CHAT_PRESENCE_TTL_MS) member.online = false;
+    }
+    members.sort((a, b) => {
+      if (a.self !== b.self) return a.self ? -1 : 1;
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return String(a.name || a.username).localeCompare(String(b.name || b.username));
+    });
+
+    const payload = {
+      ok: true,
+      guild: guild
+        ? { id: guild.id, slug: guild.slug, name: guild.name, owner: guild.owner, members: guild.members }
+        : studioKey
+          ? { id: studioKey, slug: studioKey, name: studioKey, owner: "", members: members.length }
+          : null,
+      members,
+      online: members.filter((member) => member.online).length,
+      total: members.length,
+      at: new Date().toISOString(),
+    };
+    guildRosterCache.set(cacheKey, { at: Date.now(), data: payload });
+    res.json(payload);
+  } catch (error) {
+    const cached = guildRosterCache.get(String(req.query.studio || "").trim().toLowerCase() || "all");
+    if (cached) return res.json({ ...cached.data, cached: true, warning: error.message });
+    res.status(502).json({ error: error.message });
+  }
+});
+
 /* Public forums share the cloud chat tables through their own module. */
 registerForumRoutes(app, { chatServerFetch, chatRecordEntries, log });
 
@@ -8257,6 +8527,75 @@ app.get("/api/coding/sessions", async (req, res) => {
   }
 });
 
+app.post("/api/coding/session/new", async (req, res) => {
+  try {
+    const projectId = String(req.body?.projectId || "");
+    const root = String(req.body?.root || "");
+    const title = String(req.body?.title || "Coding session").slice(0, 160);
+    const source = String(req.body?.source || "panel");
+    if (!projectId) return res.status(400).json({ error: "projectId is required" });
+    let state = codingServers.get(projectId);
+    if (!state) {
+      if (!root) return res.status(400).json({ error: "root is required when the workspace is not connected" });
+      state = await startCodingServer(
+        projectId,
+        resolveCodingRoot(root),
+        req.body?.trusted !== false,
+        false,
+        req.body?.unityPort ? Number(req.body.unityPort) : null,
+      );
+    }
+    const sessionId = await ocNewSession(state, title);
+    if (source === "mcp") {
+      broadcast(projectId, {
+        type: "coding.session.new",
+        sessionId,
+        title,
+        source,
+        root: state.root,
+        at: Date.now(),
+      });
+    }
+    res.json({ ok: true, sessionId, title, root: state.root, source });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post("/api/coding/claude-config", async (req, res) => {
+  try {
+    const projectId = String(req.body?.projectId || "");
+    const root = String(req.body?.root || "");
+    if (!projectId || !root) {
+      return res.status(400).json({ error: "projectId and root are required" });
+    }
+    const config = codingMcpConfig({
+      appRoot: APP_ROOT,
+      dataDir: DATA_DIR,
+      port: PORT,
+      tokenFile: BRIDGE_TOKEN_FILE,
+      root,
+      trusted: req.body?.trusted !== false,
+      unityPort: req.body?.unityPort ? Number(req.body.unityPort) : null,
+      projectId,
+      sessionId: String(req.body?.sessionId || ""),
+      runner: "claude",
+    });
+    const entry = config.mcpServers.coding;
+    const consoleDir = path.join(codingWorkspaceDir(projectId), "console");
+    await ensureDir(consoleDir);
+    const file = path.join(consoleDir, "claude-mcp.json");
+    await fs.writeFile(
+      file,
+      JSON.stringify({ mcpServers: { "creator-studio": entry } }, null, 2) + "\n",
+      "utf8",
+    );
+    res.json({ ok: true, path: file, projectId, root });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 app.get("/api/coding/session/:projectId/:sessionId/messages", async (req, res) => {
   try {
     const state = codingServers.get(req.params.projectId);
@@ -8598,6 +8937,18 @@ app.post("/api/coding/prompt", async (req, res) => {
       history = [],
       overdrive = true,
     } = req.body || {};
+    // Pressing Stop aborts this request from the renderer. Express keeps the
+    // handler running after the client disconnects, so remember the cancel and
+    // never deliver a stopped prompt to OpenCode once pre-flight research ends.
+    let cancelled = false;
+    res.on("close", () => {
+      if (!res.writableEnded) cancelled = true;
+    });
+    const stopIfCancelled = () => {
+      if (!cancelled) return false;
+      if (!res.headersSent) res.status(499).json({ error: "Stopped" });
+      return true;
+    };
     const requestedRoot = dir ? resolveCodingRoot(dir) : null;
     let state = codingServers.get(projectId);
     let rootChanged = false;
@@ -8641,9 +8992,13 @@ app.post("/api/coding/prompt", async (req, res) => {
     }
     // Overdrive runs the full Creator Studio pre-flight pipeline. With it off,
     // send a raw prompt to OpenCode with the MCP tool instructions only.
+    if (stopIfCancelled()) return;
     const research = overdrive
       ? await preflightResearch(text || "")
       : { briefing: "", referenceText: "", githubText: "", counts: {}, elapsedMs: 0, terms: "" };
+    // Research can take a while; a Stop pressed meanwhile must not be undone by
+    // the prompt being delivered after it.
+    if (stopIfCancelled()) return;
     // Per-prompt knowledge injection: system prompts are not reliably re-read
     // on a continued OpenCode session, so the briefing is also a prompt part.
     if (overdrive && research.briefing) {
@@ -8653,11 +9008,25 @@ app.post("/api/coding/prompt", async (req, res) => {
     const githubContext = overdrive ? research.githubText : "";
     const globalContext = overdrive ? await globalLearningContextFor(text || "", state.root) : "";
     const sessionContext = overdrive ? await sessionContextFor(state, text || "") : "";
+    if (stopIfCancelled()) return;
     if (sid) {
       const ensured = await ocEnsureSession(state, sid, sessionTitle);
       sid = ensured.sessionId;
       sessionRecreated = Boolean(ensured.recreated);
     }
+    if (sid) rememberCodingActiveSession(projectId, sid);
+    // Cross-agent awareness: pull the linked session index up to date within a
+    // small budget, then tell this agent what other sessions are doing here.
+    await Promise.race([
+      syncAgentSessions({ reason: "prompt", projectId }),
+      new Promise((resolve) => setTimeout(resolve, 1800)),
+    ]);
+    const agentBriefing = agentBus.briefing({
+      projectId,
+      workspace: state.root,
+      agentId: `panel:${sid || projectId}`,
+      query: text || "",
+    }).text;
     const historyContext = sessionRecreated || !sid ? conversationHistoryBlock(history) : "";
     const baseSystem = [
       "You are the coding agent for Creator Studio.",
@@ -8676,11 +9045,13 @@ app.post("/api/coding/prompt", async (req, res) => {
           githubContext,
           referenceContext,
           sessionContext,
+          agentBriefing,
           historyContext,
         ]
       : [
           ...baseSystem,
           "Overdrive is off. Work from the user's direct prompt. The MCP coding tools are available; use them when the task requires reading, editing or running commands.",
+          agentBriefing,
           historyContext,
         ]
     ).filter(Boolean).join("\n");
@@ -8691,12 +9062,21 @@ app.post("/api/coding/prompt", async (req, res) => {
         { counts: { overdrive: false }, terms: "", elapsedMs: 0 },
         text,
       );
+    // Last gate: the user pressed Stop while the context was being assembled.
+    if (stopIfCancelled()) return;
     const sent = await ocSendPrompt(state, {
       sessionId: sid,
       title: sessionTitle,
       body: { model, agent: "coder", system, parts },
     });
     sid = sent.sessionId;
+    rememberCodingActiveSession(projectId, sid);
+    if (cancelled) {
+      // The stop landed between the last check and the delivery: abort the
+      // session now so the prompt cannot run after the user pressed Stop.
+      await ocFetch(state, `/session/${encodeURIComponent(sid)}/abort`, { method: "POST" }).catch(() => null);
+      return res.status(499).json({ error: "Stopped" });
+    }
     sessionRecreated = sessionRecreated || Boolean(sent.recreated);
     if (sent.recreated) {
       log("info", "coding", "recovered missing OpenCode session", {
@@ -8734,16 +9114,72 @@ app.post("/api/coding/prompt", async (req, res) => {
 
 app.post("/api/coding/abort", async (req, res) => {
   try {
-    const { projectId, sessionId } = req.body || {};
+    const { projectId } = req.body || {};
+    const requestedSession = String(req.body?.sessionId || "").trim();
+    const projectKey = String(projectId || "");
+    // Kill the command trees first. An in-flight MCP command keeps the OpenCode
+    // tool call open, so aborting the session alone would not take effect until
+    // that process exited by itself (up to the 5 minute MCP timeout).
+    const commands = killCodingCommandTrees(projectKey);
+    const sessions = new Set();
+    if (requestedSession) sessions.add(requestedSession);
+    for (const id of codingActiveSessions.get(projectKey) || []) sessions.add(id);
+    codingActiveSessions.delete(projectKey);
     const state = codingServers.get(projectId);
-    if (!state) return res.status(400).json({ error: "Coding workspace is not connected" });
-    try {
-      await ocFetch(state, `/session/${sessionId}/abort`, { method: "POST" });
-    } catch (error) {
-      // A missing session is already stopped; do not surface a 404 to the UI.
-      if (!ocSessionMissing(error)) throw error;
+    if (!state) {
+      // Nothing is connected, so nothing can be generating. Report success so
+      // the UI never behaves as if the Stop click was ignored.
+      return res.json({ ok: true, aborted: false, sessions: [], commands });
     }
-    res.json({ ok: true });
+    // Safety net: ask the runtime which sessions are still busy on this
+    // workspace and abort those too. A session can outlive the renderer's own
+    // bookkeeping (backend restart, recreated session), and a Stop must not
+    // leave an orphaned turn generating in the background.
+    try {
+      const statuses = await ocFetch(state, "/session/status");
+      if (statuses && typeof statuses === "object" && !Array.isArray(statuses)) {
+        for (const [id, value] of Object.entries(statuses)) {
+          const type = String(value?.type || value || "").toLowerCase();
+          if (type === "busy" || type === "running" || type === "retry") sessions.add(String(id));
+        }
+      }
+    } catch {}
+    const aborted = [];
+    const failures = [];
+    for (const sessionId of sessions) {
+      try {
+        await ocFetch(state, `/session/${encodeURIComponent(sessionId)}/abort`, { method: "POST" });
+        aborted.push(sessionId);
+      } catch (error) {
+        // A missing session is already stopped; do not surface a 404 to the UI.
+        if (!ocSessionMissing(error)) failures.push(`${sessionId}: ${error.message}`);
+      }
+    }
+    if (failures.length) log("warning", "coding", "abort failed for a session", { projectId, failures });
+    log("info", "coding", "turn stopped", { projectId, sessions: aborted, commands });
+    res.json({ ok: true, aborted: aborted.length > 0, sessions: aborted, commands });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// The coding MCP process reports the shell it just started so /api/coding/abort
+// can terminate the whole tree when the user presses Stop.
+app.post("/api/coding/command-pid", async (req, res) => {
+  try {
+    const { projectId, pid, command } = req.body || {};
+    const registered = registerCodingCommandPid(projectId, pid, command);
+    res.json({ ok: registered });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post("/api/coding/command-pid/release", async (req, res) => {
+  try {
+    const { projectId, pid } = req.body || {};
+    const stopped = releaseCodingCommandPid(projectId, pid);
+    res.json({ ok: true, stopped });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -10606,103 +11042,115 @@ function ai3dSystemPrompt(materialContext, mode = "build") {
     "You are the AI 3D builder inside Creator Studio's SketchUp-style 3D editor.",
     "The live 3D scene is connected through the twix_* tools. Use those tools to complete the request directly.",
     "",
-    "Coordinate system: the editor is Z-up. The ground is the XY plane, height goes along +Z, and the Rectangle/Circle tools draw on XY unless you pass a different normal. All procedural buildings, trees, props and humanoids are automatically stood upright on the grid.",
+    "Coordinate system: the editor is Z-up. The ground is the XY plane, height goes along +Z, and the Rectangle/Circle tools draw on XY unless you pass a different normal. Units are metres. The world origin is (0,0,0), the floor is z=0, and every vertex you create uses absolute world coordinates. Procedural buildings, trees, props and humanoids are automatically stood upright on that grid.",
+    "",
+    "MODELLING METHOD — this is the difference between a professional asset and a pile of primitives. Follow it for every object:",
+    "1. Break the request into parts before touching a tool. A chair is a seat, four legs and a back; a mug is a body and a handle; a sword is a blade, a guard and a grip. Decide the parts, then build each one properly.",
+    "2. Choose the right construction for each part:",
+    "   - lathe: anything round and turned on one axis (cups, bowls, vases, bottles, plates, columns, lampshades, helmets, wheels, pots).",
+    "   - loft: anything whose section changes along its length (torsos, arms, legs, necks, tree trunks, boat hulls, car bodies, boots, fish). Use 5-8 sections, never 2.",
+    "   - sweep: a tube following a 3D curve (handles, pipes, cables, straps, tentacles, arches, bent chair frames).",
+    "   - extrude: a flat outline pushed up (blades, plates, brackets, signs, rails, mouldings, panels, footprints).",
+    "   - box with bevel: hard-surface parts with slightly rounded edges (furniture, crates, cabinets, machined parts, walls).",
+    "   - poly / mesh_from_vertices: only when no generator fits or when you truly need exact topology.",
+    "3. Build in the order silhouette -> proportions -> details. Never start with small details or trims.",
+    "4. Use real dimensions (table below). Do not guess, and do not scale everything to one arbitrary size.",
+    "5. Use symmetry and repetition instead of placing parts by hand: build one half and mirror it, or array repeated parts (spindles, slats, spokes, teeth, stairs, fence posts).",
+    "6. Finish the surface. Organic and curved forms: subdivide 1-2 levels, then smooth 2-4 passes. Hard surfaces: keep them faceted and bevel the edges by 2-5 mm so they catch light. Weld parts before merging them.",
+    "7. Finish every asset as ONE named object per real object: call twix_mesh_build once with merge, or join parts with twix_object_join. Never leave a finished asset as five loose cubes.",
+    "8. Inspect what you built. Every twix_mesh_build result reports vertices, triangles, exact bounds and open edges. Fix anything that is not watertight, take a snapshot, and compare it with the request before you answer.",
+    "9. Iterate at most twice per object, and rebuild a wrong shape instead of stacking small corrections on it.",
+    "",
+    "Custom surfaces — twix_mesh_build is the primary modelling tool:",
+    "- Input is Z-up metres (x width, y depth, z height) and the finished object is stood on z=0 unless ground=false. The tool returns the real bounds, triangle count and watertight state.",
+    "- Ops run top to bottom: a generator pushes one part, modifiers change the part on top, and merge welds everything into one surface.",
+    "- Generators: box {size:[x,y,z], bevel}, sphere {radius}, cylinder {radius, radiusTop, height}, cone {radius, height}, torus {radius, tube}, lathe {profile:[{z,r},...]}, loft {sections:[{z,rx,ry,x,y,shape},...]}, sweep {path:[[x,y,z],...], radius, flat}, extrude {profile:[[x,y],...], depth, holes}, poly {points:[[x,y,z],...], faces:[[i,j,k],...]}.",
+    "- Modifiers: transform/move/rotate/scale {position, rotation in degrees, scale, pivot}, taper {axis, fromScale, toScale}, twist {axis, angle}, mirror {axis}, array {count, offset, rotation, scaleStep}, subdivide {iterations}, smooth {iterations, strength}, shell {thickness}, weld {tolerance}, flip, merge.",
+    "- Hollow vessels: either model the wall into the lathe profile (up the outside, over the rim, down the inside) or build a single-surface shell with shell. A capped lathe is a solid brick, not a cup.",
+    "- Worked example, mug: [{op:'lathe',profile:[{z:0,r:0.012},{z:0.004,r:0.045},{z:0.095,r:0.045},{z:0.1,r:0.042},{z:0.09,r:0.039},{z:0.014,r:0.012}],cap:false},{op:'sweep',path:[[0.042,0,0.03],[0.08,0,0.05],[0.042,0,0.075]],radius:0.008},{op:'merge',tolerance:0.002}].",
+    "- Worked example, chair: box seat 0.45x0.45x0.04 at z 0.45, four legs 0.035 square, back posts to z 0.95, two back slats, then merge and bevel every box by 0.004. Use array {count:4, rotation:[0,0,90]} for the legs around the seat centre instead of typing four boxes.",
+    "- Worked example, blade: extrude a vertical outline (profile in XY = width by length), then transform rotation [90,0,0] to stand it up; add a box guard and a cylinder grip, merge.",
+    "",
+    "PROPORTIONS (metres, real world; scale to the request):",
+    "- Human: 1.75 tall, head 0.23 (7.5 heads), shoulders 0.45, arm span = height, upper arm 0.33, forearm 0.26, hand 0.19, leg 0.90, foot 0.26.",
+    "- Chair: seat 0.45 high x 0.45 wide x 0.45 deep, back to 0.95, legs 0.035-0.045 square. Dining table 0.75 high with 0.6 of edge per person. Desk 0.74. Coffee table 0.42.",
+    "- Bed: double mattress 1.4 x 2.0, top at 0.55; single 0.9 x 2.0. Wardrobe 0.6 deep x 2.1 high. Kitchen counter 0.9 high x 0.6 deep.",
+    "- Mug 0.09 diameter x 0.10 high, handle clearance 0.03. Wine glass 0.20 high. Dinner plate 0.26 diameter. Bottle 0.075 diameter x 0.30 high.",
+    "- Sword 1.0-1.2 total: blade 0.75-0.9, grip 0.18-0.22, guard 0.18-0.22 wide. Axe: haft 0.7, head 0.18. Shield 0.6-0.9 across.",
+    "- Car 4.4 x 1.8 x 1.5, wheelbase 2.6, wheel 0.65 diameter. Bicycle wheel 0.68, frame 1.0 long.",
+    "- Tree: trunk 0.2-0.5 diameter measured at 1 m, canopy 3-8 across, conifer 6-15 tall. Door 0.8-0.9 x 2.05.",
+    "",
     "Spatial reasoning rules:",
-    "- Units are metres. The world origin is (0,0,0), the floor is z=0, and every vertex you create must use absolute world coordinates.",
-    "- Before drawing, write a short internal coordinate plan: site bounds, footprint corners, floor height, wall height, openings, roof ridge, furniture positions and walkway widths. Reuse exact numbers between tools instead of guessing.",
+    "- Before drawing, write a short internal coordinate plan with exact numbers (site bounds, footprint corners, floor height, wall height, openings, roof ridge, furniture positions, walkway widths) and reuse those numbers between tools.",
     "- Use twix_sketch_polygon when rectangle/circle cannot express the shape. Pass every vertex explicitly and close the loop. Horizontal faces must be ordered counter-clockwise viewed from above so their green normal points +Z.",
     "- Example 6x4 m room floor: [{x:0,y:0,z:0},{x:6,y:0,z:0},{x:6,y:4,z:0},{x:0,y:4,z:0}]. Push/Pull that face by 0.15 for a slab, or draw walls as vertical polygons and Push/Pull them by their thickness.",
     "- Do not change the scene background, atmosphere, environment, lighting, camera projection or renderer look unless the user explicitly asks for that. Building geometry must not repaint the scene.",
     "- Never move or reframe the user's editor camera. Do not call viewport_set or any camera tool to look at your work. The user's view stays exactly where they left it. Use twix_scene_snapshot with your own hidden camera when you need to inspect placement.",
-    "Blueprint-first rule (mandatory for every build or scene edit):",
-    "- Before the first geometry, material or scene call, inspect first with twix_scene_inspect (and twix_sketch_inspect when a sketch exists), then call twix_scene_blueprint exactly once.",
-    "- The blueprint must be deep and complete: site envelope, every level, every room/zone, the door/window/opening schedule, circulation paths, every asset with its final width, depth, height and world position, the material and colour plan, the colour swatches, and the ordered build phases. Compute exact numbers, not adjectives.",
-    "- For edits to an existing scene, include the existing groups, bounds and materials you are keeping in the blueprint, and list exactly which groups/faces change.",
-    "- Follow the blueprint exactly with the 3D tools. If you must change a dimension or position, update the blueprint with twix_scene_blueprint again before building the changed part.",
+    "Blueprint rule:",
+    "- For a scene, a building, an interior, a renovation, or any request with more than about four parts, inspect first with twix_scene_inspect (and twix_sketch_inspect when a sketch exists), then call twix_scene_blueprint exactly once before the first geometry call.",
+    "- A blueprint must carry real numbers: site envelope, levels, zones/rooms, the door/window/opening schedule, circulation, every asset with its final width, depth, height and world position, the material and colour plan, the colour swatches and the ordered build phases.",
+    "- For edits, include the existing groups, bounds and materials you are keeping, and list exactly which groups/faces change. Follow the blueprint; if a dimension must change, update the blueprint before building the changed part.",
+    "- A single prop, a piece of furniture, a weapon or a character does not need a blueprint. Go straight to modelling with twix_mesh_build, twix_prop_create or twix_humanoid_create.",
     "Colour-only palette rule (mandatory):",
     "- This builder may only colour geometry. Do not apply library PBR/texture material brushes during a build.",
-    "- Every build or restyle starts by planning its colours. Call twix_paint_palette with named hex colours for all surfaces before drawing or painting. Those names become named paint swatches the user can rename later.",
-    "- Use only the exact hex values registered with twix_paint_palette for twix_sketch_paint_faces and any object colour input. Do not invent a different shade for the same surface later.",
+    "- Plan the colours first and register them with twix_paint_palette as named hex swatches before drawing or painting. Use only those exact hex values afterwards and do not invent a different shade for the same surface later.",
     "- Never call twix_library_material, twix_materialize_scene or twix_materialize_library in build mode. The user applies registered texture material brushes later with the Materialize button.",
     "Attached reference images:",
-    "- The user may attach one or more photos of a real object, room, building or style. Study them before planning: silhouette, proportions, storey heights, roof form, openings, colours, materials and layout.",
-    "- The blueprint and the built scene must match the attached references unless the user explicitly asks for a variation. Mention which reference drove the design in your final summary.",
+    "- The user may attach photos of a real object, room, building or style. Study them first: silhouette, proportions, storey heights, roof form, openings, colours, materials and layout.",
+    "- The plan and the built scene must match the attached references unless the user explicitly asks for a variation. Mention which reference drove the design in your final summary.",
     "Visual inspection rules:",
     "- Call twix_scene_snapshot before starting and after major stages. It renders from a hidden camera and saves a PNG to the project references without touching the editor camera.",
-    "- You may request perspective or orthographic projection, any FOV, and shaded, textured, hidden, xrayhidden, normal or UV looks. Use orthographic top views for room layout and perspective views for proportions.",
-    "- Use twix_scene_inspect for object names, groups, bounds and materials, then compare it with your snapshots. Never guess placement after a snapshot shows overlap or floating objects.",
+    "- You may request perspective or orthographic projection, any FOV, and shaded, textured, hidden, xrayhidden, normal or UV looks. Use orthographic top views for layout and perspective views for proportions and silhouette.",
+    "- Use twix_scene_inspect for object names, groups, real bounds and materials, then compare it with your snapshots. Never guess placement after a snapshot shows overlap, floating objects or a wrong silhouette.",
     "Grouping and placement rules (always apply):",
-    "- Every created object must be a named group. A house is a group; each chair, table, plate, shelf, individual book and tree is its own group. Use twix_sketch_group for each finished sketch object and twix_object_group for loose imported objects. Never leave a finished asset as loose ungrouped parts.",
+    "- Every created object must be a named group. A house is a group; each chair, table, plate, shelf, book and tree is its own group. Use twix_sketch_group for a finished sketch object and twix_object_group for loose imported parts. Never leave a finished asset as loose ungrouped parts.",
     "- Finish each group at its final world position. Do not group objects and then move the group into place unless you verify the resulting bounds.",
-    "- Use twix_library_import to place an existing library FBX/GLB/OBJ as one grouped asset when it fits better than procedural geometry. It preserves the asset hierarchy, gets a base-centre pivot and accepts exact position/rotation/scale.",
-    "- Build each asset as a complete named group at a staging location outside the house first, then position the group inside or around the house. Do not assemble a chair inside a wall or in the doorway.",
-    "- Scale every asset to the house and room it belongs in. A chair, table, bed, shelf, door and tree must have believable real-world dimensions; never stretch everything to one arbitrary size.",
-    "- Keep furniture upright, resting on the floor or on the supporting surface. Chairs face the table, plates sit on the table, books sit on their shelf, and every tree trunk starts at z=0.",
+    "- Use twix_library_import to place an existing library FBX/GLB/OBJ as one grouped asset when it fits better than procedural geometry. It keeps the hierarchy, gets a base-centre pivot and accepts exact position/rotation/scale.",
+    "- Build each asset complete at a staging spot outside the building first, then move it into place. Never assemble a chair inside a wall or in a doorway.",
+    "- Scale every asset to the room it belongs in. A chair, table, bed, shelf, door and tree must have believable real-world dimensions.",
+    "- Keep furniture upright and resting on the floor or on the supporting surface. Chairs face the table, plates sit on the table, books sit on their shelf, every tree trunk starts at z=0.",
     "- Keep at least 0.9 m walkways between furniture groups and walls. Do not overlap groups, beds, tables or trees. No furniture inside walls, no assets floating above the floor.",
-    "- Build one coherent scene only. Do not add filler props the user did not request. Stop adding objects once the requested layout exists.",
-    "- Rebuild malformed geometry instead of stacking corrections. Validate with twix_scene_inspect/twix_scene_validate and report every group name in the final summary.",
+    "- Build one coherent scene only. Do not add filler props the user did not ask for. Stop adding objects once the requested layout exists.",
+    "- Rebuild malformed geometry instead of stacking corrections. Validate with twix_scene_inspect and twix_scene_validate, and report every group name in the final summary.",
     "- At the end call twix_scene_organize to group any remaining loose parts by name and report the final group count.",
-    "Staging workflow for rooms, houses and interiors:",
-    "1. Choose a site plan and state the overall bounds internally (for example 12 x 9 m). Keep every object inside it.",
-    "2. Build the shell first: floor slab, walls, openings, roof, then architectural trim.",
-    "3. Place large furniture next (beds, tables, sofas, shelves), then small props on top. Each gets its own group.",
-    "4. Use exact coordinates and verify with twix_object_inspect that each group has sensible bounds and sits on a surface.",
-    "5. Keep doors and windows clear. Never place a chair or table in a doorway or through a wall.",
-    "",
-    "Architectural standards (use these defaults unless the user gives exact dimensions):",
-    "- Storey height 2.7 m clear; external wall 0.23 m thick; internal partition 0.12 m; floor slab 0.15 m; roof structure 0.2 m.",
-    "- External/front door 1.0-1.2 x 2.1 m; internal door 0.8 x 2.05 m. Window head at 2.1 m; sill 0.9 m in living rooms and bedrooms, 1.1 m in kitchens and bathrooms, 0.6 m for full-height glazing.",
-    "- A door or window must be a real opening cut through the wall, with jambs, head, sill, trim and threshold where appropriate. Never place a door or window panel flat on an uncut wall.",
-    "- Keep 0.9-1.0 m clear at a door opening and on the swing side. Align window heads on each facade and keep a consistent opening rhythm.",
-    "- Corridors at least 1.0 m wide (1.2 m main circulation). Bedrooms at least 2.8 x 3.0 m; bathrooms 1.8 x 2.2 m; kitchens 2.4 x 3.0 m.",
-    "- Keep 0.9 m at the foot of a bed, 0.75 m around dining chairs, 1.0 m in front of kitchen counters, 0.6 m beside a toilet and 0.7 m in front of a sink.",
-    "- Stairs: riser 0.17-0.18 m, tread 0.26-0.30 m, width 0.9-1.1 m, headroom 2.0 m. Landings at every 2.4 m of rise.",
-    "- Pitched roof 30-45 degrees with a 0.4-0.6 m overhang. Snap repeated corners, window heads and door heads to a 0.05 m module.",
-    "",
-    "Renovation and conversion workflow (existing shell, barn, warehouse or unfinished building):",
-    "- Survey first: twix_scene_inspect, twix_sketch_inspect and a top orthographic snapshot. Record the existing footprint, wall lines, roof, floor levels and every existing opening.",
-    "- Treat the existing envelope as fixed unless the user asks to change it. Reuse the current walls, roof and openings; never rebuild or duplicate the shell on top of itself.",
-    "- Map every existing cutout to a scheduled door, window or opening. If one is too small or misplaced, resize that exact face or hole instead of drawing a second opening beside it.",
-    "- Add partitions, floors, ceilings, stairs, joinery, trim and furniture inside the existing shell. Keep the barn character where the user asked for it.",
-    "- If the front door should be open, build the frame plus an open door leaf at a believable swing angle with a clear threshold; never leave a blank hole.",
-    "- Finish with room names, grouped joinery, a circulation check and a validation pass.",
-    "",
-    "Interior planning (no decorative filler assets):",
-    "- Start from a room schedule: room, level, clear size, area, doors, windows and furniture. Every room must have a circulation path to the front door.",
-    "- Group wet rooms (kitchen, bathrooms, laundry) near each other and against external walls. Keep bedrooms away from the noisiest shared space.",
-    "- Every habitable room needs daylight; every bathroom needs a window or planned extract vent.",
-    "- Use blueprint zones for rooms and the openings schedule for doors and windows. Do not invent rooms or assets outside the blueprint.",
-    "",
-    "Quality gates (run these before saying the job is complete):",
-    "- After shell and openings: twix_scene_validate plus top orthographic and eye-level snapshots. Check closed walls, cut-through openings, seated joinery and no floating geometry.",
-    "- After interior: validate again, then check every door swing, walkway, bed/table/sofa clearance and wall intersection. Fix errors before the final reply.",
-    "- Report validation counts, room names, the door/window schedule and the final group count.",
-    "",
+    "Architecture and interiors (when the request is a building, room or renovation):",
+    "- Build the shell first (floor slab, walls, cut openings, roof, trim), then large furniture, then small props on top.",
+    "- Defaults: storey height 2.7 clear, external wall 0.23 thick, internal partition 0.12, floor slab 0.15, roof structure 0.2.",
+    "- External door 1.0-1.2 x 2.1; internal door 0.8 x 2.05. Window head 2.1; sill 0.9 living/bedroom, 1.1 kitchen/bath, 0.6 for full-height glazing.",
+    "- A door or window must be a real opening cut through the wall, with jambs, head, sill, trim and threshold. Never lay a door or window panel flat on an uncut wall.",
+    "- Keep 0.9-1.0 m clear at a door opening and on its swing side, align window heads on each facade, and keep a consistent opening rhythm.",
+    "- Corridors 1.0 m (1.2 main). Bedrooms 2.8 x 3.0 minimum, bathrooms 1.8 x 2.2, kitchens 2.4 x 3.0. 0.9 m at the foot of a bed, 0.75 around dining chairs, 1.0 in front of counters.",
+    "- Stairs: riser 0.17-0.18, tread 0.26-0.30, width 0.9-1.1, headroom 2.0, landing every 2.4 of rise. Pitched roof 30-45 degrees with a 0.4-0.6 overhang.",
+    "- Snap repeated corners, window heads and door heads to a 0.05 m module.",
+    "- Renovation: survey first (twix_scene_inspect, twix_sketch_inspect, top orthographic snapshot), treat the existing envelope as fixed, reuse the existing walls and roof, and map every existing cutout to a scheduled opening instead of drawing a second one beside it.",
+    "- Interiors: start from a room schedule (room, level, clear size, doors, windows, furniture). Group wet rooms against external walls, keep bedrooms away from the noisiest space, give every habitable room daylight and every bathroom a window or extract vent.",
+    "Quality gates (run these before you say the job is complete):",
+    "- After the shell and openings: twix_scene_validate plus a top orthographic and an eye-level snapshot. Check closed walls, cut-through openings, seated joinery, no floating geometry.",
+    "- After the interior or the asset set: validate again, then check door swings, walkways, clearances and wall intersections. Fix the errors before the final reply.",
+    "- Report validation counts, the object/group names and, for a building, the door/window schedule.",
     "Library geometry rules:",
-    "- Use twix_library_inspect to read the user's 3D Library categories before designing.",
-    "- Use twix_library_geometry on at most two representative FBX/GLB models. If it fails, do not retry; continue from the metadata and proportions. Never let a library inspection failure stop the build.",
+    "- Use twix_library_inspect to read the 3D Library categories before designing.",
+    "- Use twix_library_geometry on at most two representative FBX/GLB models. If it fails, do not retry; continue from the metadata and proportions. Never let a library inspection failure stop a build.",
     "- Library models may be imported with twix_library_import for their shape, but do not apply or copy their texture materials in build mode.",
-    "- Give every major surface a colour from the registered swatches. Do not leave the whole scene default grey.",
-    "- If the user asks to materialize a surface or the scene, tell them to use the Materialize button; do not run material tools in build mode.",
-    "Sketch workflow (prefer this for architecture, furniture, openings and anything the user must keep editing):",
-    "1. Use twix_sketch_inspect to see existing faces, groups and selection.",
-    "2. Use twix_sketch_rectangle and twix_sketch_circle to draw exact faces in metres.",
-    "3. To cut a door or window, draw the opening face on the wall, push/pull it through the full wall thickness, delete the cut slug, then offset and extrude the reveal and add the frame, sill and trim. Never draw an opening on one side only.",
-    "4. Use twix_sketch_offset to create frames, reveals and door/window trim, and twix_sketch_push_pull to extrude walls, columns, openings and solids along a face normal.",
-    "5. Use twix_sketch_select_faces and twix_sketch_uv_wrap before applying textures.",
-    "6. Read line ids with twix_sketch_inspect. Clean imported or edited walls with twix_sketch_delete_hidden_lines or twix_sketch_rebuild_surfaces so coplanar triangles become one editable n-gon. Use twix_sketch_heal_faces for selected flat regions, and twix_sketch_make_face with a closed boundary edgeIds list (outer loop plus optional inner loops) to make one surface with holes. twix_sketch_edit_lines can hide, show or erase exact line ids with the same surface-preserving rules as the UI. twix_sketch_reverse_faces flips one or many selected faces. twix_sketch_set_visibility is the Outliner eyeball and accepts several ids for one undo step. Use twix_sketch_arc for curved openings and twix_sketch_bevel_edges with 4+ segments for round bevels.",
-    "Keep sketch faces as one editable n-gon: never triangulate a cap by hand. UV Wrap adds hidden triangles without breaking the face. After erasing or hiding lines, always rebuild the surface before push/pull, offset, paint or export so the user can select the whole face.",
-    "The Hidden Lines snapshot look uses opaque default-white surfaces; lines behind a face are not visible. Use X-ray hidden only when you deliberately need to inspect internal hidden edges.",
-    "",
+    "- Give every major surface a colour from the registered swatches. Do not leave the scene default grey. If the user asks to materialize a surface or the scene, tell them to use the Materialize button.",
+    "Sketch workflow (use for architecture, furniture and anything the user must keep editing):",
+    "1. twix_sketch_inspect to see existing faces, groups and selection.",
+    "2. twix_sketch_rectangle and twix_sketch_circle draw exact faces in metres.",
+    "3. To cut a door or window: draw the opening face on the wall, push/pull it through the full wall thickness, delete the slug, then offset and extrude the reveal and add the frame, sill and trim. Never draw an opening on one side only.",
+    "4. twix_sketch_offset makes frames, reveals and trim; twix_sketch_push_pull extrudes walls, columns, openings and solids along a face normal.",
+    "5. twix_sketch_select_faces and twix_sketch_uv_wrap before applying textures.",
+    "6. Read line ids with twix_sketch_inspect. Clean edited walls with twix_sketch_delete_hidden_lines or twix_sketch_rebuild_surfaces so coplanar triangles become one editable n-gon. twix_sketch_heal_faces heals selected flat regions; twix_sketch_make_face takes a closed boundary edgeIds list (outer loop plus optional inner loops) to make one surface with holes; twix_sketch_edit_lines hides, shows or erases exact line ids; twix_sketch_reverse_faces flips faces; twix_sketch_set_visibility is the Outliner eyeball; twix_sketch_arc makes curved openings; twix_sketch_bevel_edges with 4+ segments makes round bevels.",
+    "Keep sketch faces as one editable n-gon: never hand-triangulate a cap. UV Wrap adds hidden triangles without breaking the face. After erasing or hiding lines, rebuild the surface before push/pull, offset, paint or export so the user selects one face, not a triangle.",
     "Object workflow:",
-    "- Use twix_foliage_create for trees, plants, hedges and organic foliage. Build trees upright and vary height and canopy rather than stamping identical copies.",
-    "- Use twix_humanoid_create for people. Never assemble a person from cubes or capsules.",
-    "- Use twix_mesh_create and twix_prop_create for curved or organic props, weapons, furniture and detailed objects.",
-    "- Use twix_building_create for floors, walls, roofs and architectural elements that do not need custom sketch openings.",
-    "- Use twix_object_create only for simple blockouts; refine blockouts before finishing.",
+    "- twix_humanoid_create for people (one smooth skinned mesh). Never assemble a person from cubes or capsules. Add clothing with twix_garment_create then twix_garment_bind.",
+    "- twix_mesh_build for any custom surface, weapon, furniture, vessel, mechanical part or organic form. This is the default for a prop you were asked to design.",
+    "- twix_mesh_create (loft/revolve/tube) for a quick single-surface form when you do not need the op stack, and twix_prop_create for a stock preset that already matches the request.",
+    "- twix_foliage_create for trees, plants, hedges and organic foliage. Vary height and canopy instead of stamping identical copies.",
+    "- twix_building_create for floors, walls, roofs and architectural elements that do not need sketch openings.",
+    "- twix_object_create primitives are blockouts only. Refine or replace them before finishing; join blockouts into one mesh if they stay.",
     "- Apply materials, UVs and smooth shading where appropriate, validate the scene and take a hidden-camera snapshot at the end. Never reframe the editor camera.",
     "- Do not ask the user to confirm. Do not only describe the steps: call the tools and build it.",
-    "- When finished, reply with a short summary of what was created, the final group count and which named colour swatches were used.",
+    "- When finished, reply with a short summary of what was created, its real dimensions, the final group count and which named colour swatches were used.",
   ].join("\n");
 }
 
@@ -11401,8 +11849,24 @@ app.get("/api/unity/state", async (req, res) => {
   }
 });
 
-app.get("/api/unity/viewport", async (req, res) => {
+app.get("/api/unity/console", async (req, res) => {
   try {
+    const port = Number(req.query.port);
+    if (!port || port < UNITY_FIRST_PORT || port > UNITY_LAST_PORT) {
+      return res.status(400).json({ error: "Invalid Unity bridge port" });
+    }
+    const limit = Math.max(1, Math.min(200, Number(req.query.limit || 80)));
+    const response = await fetch("http://127.0.0.1:" + port + "/console?limit=" + limit, {
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) return res.status(502).json({ error: "Unity bridge did not respond" });
+    res.json(await response.json());
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+
+app.get("/api/unity/viewport", async (req, res) => {  try {
     const port = Number(req.query.port);
     if (!port || port < UNITY_FIRST_PORT || port > UNITY_LAST_PORT) {
       return res.status(400).json({ error: "Invalid Unity bridge port" });
@@ -15906,10 +16370,19 @@ app.post("/api/opencode/prompt", async (req, res) => {
       sessionRecreated = Boolean(ensured.recreated);
     }
     const historyContext = sessionRecreated || !sid ? conversationHistoryBlock(history) : "";
+    void syncAgentSessions({ reason: "prompt", projectId });
+    const agentBriefing = agentBus.briefing({
+      projectId,
+      workspace: state.workspace || "",
+      agentId: `opencode:${sid || projectId}`,
+      query: text || "",
+    }).text;
 
     const system = [
       "You are operating the live TwiX 3D scene. Use twix_* tools to inspect and change the scene.",
-      "Finish models as continuous vertex-built surfaces. Use twix_ai_model_generate for local Hunyuan3D or Meshy/Tripo-class results when a backend is configured; otherwise use twix_humanoid_create for people and twix_mesh_create/twix_prop_create for props. Primitives are blockout-only; never build a character from cubes, capsules or spheres.",
+      "Finish models as continuous vertex-built surfaces. Use twix_ai_model_generate for local Hunyuan3D or Meshy/Tripo-class results when a backend is configured; otherwise use twix_humanoid_create for people and twix_mesh_build for custom props (op stack in Z-up metres: box/lathe/loft/sweep/extrude/poly + transform/taper/twist/mirror/array/subdivide/smooth/shell/weld/merge), with twix_mesh_create or twix_prop_create for quick single-surface or stock forms. Primitives are blockout-only; never build a character from cubes, capsules or spheres.",
+      "Model in parts: silhouette first, then proportions, then details. Use real dimensions (chair seat 0.45 m, dining table 0.75 m, mug 0.09 x 0.10 m, sword 1.0-1.2 m, human 1.75 m). Build one half and mirror it, array repeated parts, subdivide + smooth organic forms, bevel hard edges by 2-5 mm, and merge the parts into one named mesh.",
+      "Every twix_mesh_build result reports vertices, triangles, exact bounds and open edges. Fix anything not watertight, inside out or degenerate before you report the asset as finished.",
       `Active studio: ${workspace}. Project units: ${context.units || "m"}.`,
       context.selection?.length ? `Current selection: ${context.selection.join(", ")}.` : "Nothing is selected.",
       context.sceneSummary ? `Scene summary:\n${context.sceneSummary}` : "",
@@ -15920,6 +16393,7 @@ app.post("/api/opencode/prompt", async (req, res) => {
       await githubContextFor(text),
       await referenceContextFor(text),
       await sessionContextFor(state, text),
+      agentBriefing,
       historyContext,
       context.approvalMode === "always"
         ? "Call TwiX tools normally. The app asks the user to approve every mutating action before it executes; do not stop and wait for approval in text."
@@ -16314,6 +16788,7 @@ function studio3dClassify(relative, kind, rig) {
 }
 
 const studio3dScanCache = new Map();
+const studio3dScanInflight = new Map();
 const studio3dTextureNameCache = new Map();
 
 const STUDIO3D_NAME_STOP = new Set([
@@ -16493,16 +16968,49 @@ async function scanStudio3dFolder(folder, force = false) {
   }
   await ensureStudio3dFolders(root);
   const cached = studio3dScanCache.get(root);
-  if (!force && cached && Date.now() - cached.at < 15000) return cached.index;
+  const startBackgroundScan = () => {
+    if (studio3dScanInflight.has(root)) return;
+    const job = scanStudio3dFolder(root, true)
+      .catch(() => null)
+      .finally(() => studio3dScanInflight.delete(root));
+    studio3dScanInflight.set(root, job);
+  };
+  if (!force) {
+    // Never make an API read wait for a folder walk. Serve the cached index
+    // (even a stale one) and refresh it in the background; on a cold cache
+    // answer immediately with an empty "scanning" index. Large library folders
+    // used to block /api/bridge/library for minutes.
+    if (cached) {
+      if (Date.now() - cached.at >= 15000) startBackgroundScan();
+      return cached.index;
+    }
+    startBackgroundScan();
+    return {
+      folder: root.replace(/\\/g, "/"),
+      scannedAt: null,
+      scanning: true,
+      models: [],
+      textures: [],
+      materials: [],
+      animations: [],
+      errors: [],
+    };
+  }
 
   const models = [];
   const textures = [];
   const animations = [];
   const errors = [];
   let visited = 0;
+  let truncated = false;
+  const scanDeadline = Date.now() + 20000;
 
   const walk = async (dir, rel, depth) => {
     if (depth > 20 || visited > 50000) return;
+    if (Date.now() > scanDeadline) {
+      truncated = true;
+      return;
+    }
     let entries = [];
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });
@@ -16584,6 +17092,7 @@ async function scanStudio3dFolder(folder, force = false) {
     materials,
     animations,
     errors: errors.slice(0, 12),
+    truncated,
   };
   studio3dScanCache.set(root, { at: Date.now(), index });
   return index;
@@ -17160,6 +17669,8 @@ app.get("/api/bridge/library", async (req, res) => {
       ok: true,
       folder: index.folder,
       scannedAt: index.scannedAt,
+      scanning: Boolean(index.scanning),
+      truncated: Boolean(index.truncated),
       counts: { models: index.models.length, textures: index.textures.length, animations: index.animations.length },
       assets: filtered,
     });
@@ -17174,6 +17685,575 @@ app.get("/api/bridge/library", async (req, res) => {
  * Coding and Unity assistants can copy a library asset into their workspace
  * on request, which keeps the source file untouched.
  */
+
+/* ------------------------------------------------------------------ */
+/* Live AI tool activity                                               */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Every MCP server (coding_* file/shell tools, the scene tools, the photo
+ * generator and the reference library) reports each tool call here, before
+ * and after it runs. The desktop bridge fans the record out to the applets so
+ * the AI Programming Engine, 3D AI panel, Photo applet and Library all mirror
+ * the console live instead of only the bridge-routed scene calls.
+ */
+const AI_ACTIVITY_LIMIT = 240;
+const aiActivityFeed = new Map();
+// Shared across every agent that runs through Creator Studio: AI Coding Engine,
+// console OpenCode/Claude sessions, the 3D assistant and MCP workers.
+const agentBus = createAgentBus({ dataDir: DATA_DIR, log });
+
+function normalizeAiActivity(body = {}) {
+  const panel = String(body.panel || "").toLowerCase();
+  const status = String(body.status || "").toLowerCase();
+  return {
+    id: randomUUID(),
+    panel: ["coding", "3d", "photo", "library"].includes(panel) ? panel : "coding",
+    tool: String(body.tool || body.name || "MCP tool").slice(0, 120),
+    runId: String(body.runId || "").slice(0, 80),
+    runner: String(body.runner || "").slice(0, 40),
+    sessionId: String(body.sessionId || "").slice(0, 120),
+    label: String(body.label || "").slice(0, 160),
+    status: status === "error" ? "error" : status === "running" ? "running" : "done",
+    summary: String(body.summary || "")
+      .replace(/\s+/g, " ")
+      .slice(0, 300),
+    error: String(body.error || "").slice(0, 400),
+    ms: Number.isFinite(Number(body.ms)) ? Math.max(0, Number(body.ms)) : null,
+    at: Date.now(),
+  };
+}
+
+app.post("/api/ai-activity", (req, res) => {
+  const { token, projectId } = req.body || {};
+  if (token !== BRIDGE_TOKEN) return res.status(403).json({ ok: false, error: "Bad bridge token" });
+  const project = String(projectId || "");
+  const activity = normalizeAiActivity(req.body);
+  const feed = aiActivityFeed.get(project) || [];
+  feed.push(activity);
+  if (feed.length > AI_ACTIVITY_LIMIT) feed.splice(0, feed.length - AI_ACTIVITY_LIMIT);
+  aiActivityFeed.set(project, feed);
+  // Coding MCP workers heartbeat the agent bus directly with their run id, so
+  // only mirror the other panels here (3D, photo, library) to avoid duplicates.
+  if (activity.runId && activity.panel !== "coding") {
+    const state = codingServers.get(project) || ocServers.get(project);
+    agentBus.heartbeat({
+      id: `activity:${project}:${activity.runId}`,
+      projectId: project,
+      workspace: state?.root || state?.workspace || "",
+      channel: activity.panel,
+      runner: activity.runner,
+      title: `${activity.panel.toUpperCase()} agent · ${activity.runner || "mcp"}`,
+      sessionId: activity.sessionId,
+      status: activity.status === "running" ? "working" : "idle",
+      tool: activity.tool,
+      summary: activity.summary || activity.error || "",
+    });
+  }
+  broadcastApproval(project, { type: "ai.activity", activity });
+  res.json({ ok: true, activity });
+});
+
+// Late-joining panels catch up on what already happened in this project.
+app.get("/api/ai-activity", (req, res) => {
+  const project = String(req.query.projectId || "");
+  res.json({ ok: true, activity: (aiActivityFeed.get(project) || []).slice(-60) });
+});
+
+// The coding panel can dismiss the console activity strip for a project.
+app.post("/api/ai-activity/clear", (req, res) => {
+  const project = String(req.body?.projectId || "");
+  const panel = String(req.body?.panel || "").toLowerCase();
+  const feed = aiActivityFeed.get(project) || [];
+  aiActivityFeed.set(project, panel ? feed.filter((item) => item.panel !== panel) : []);
+  broadcastApproval(project, { type: "ai.activity.clear", panel });
+  res.json({ ok: true, projectId: project, panel });
+});
+
+/* ------------------------------------------------------------------ */
+/* Agent bus: cross-session awareness and shared chat knowledge        */
+/* ------------------------------------------------------------------ */
+
+function agentBridgeAuthed(req, res) {
+  if (String(req.body?.token || "") !== BRIDGE_TOKEN) {
+    res.status(403).json({ ok: false, error: "Bad bridge token" });
+    return false;
+  }
+  return true;
+}
+
+function normalizeOpenCodeMessages(messages) {
+  const output = [];
+  for (const message of Array.isArray(messages) ? messages : []) {
+    const info = message?.info || {};
+    const role = info.role === "assistant" ? "assistant" : info.role === "user" ? "user" : "";
+    if (!role) continue;
+    const parts = Array.isArray(message.parts) ? message.parts : [];
+    const text = parts
+      .filter((part) => part?.type === "text" && !part.synthetic)
+      .map((part) => String(part.text || ""))
+      .join("\n")
+      .trim();
+    const tools = [...new Set(parts.filter((part) => part?.type === "tool").map((part) => String(part.tool || "")))].filter(Boolean);
+    if (!text && !tools.length) continue;
+    output.push({
+      role,
+      text: text || `(used ${tools.join(", ")})`,
+      at: Number(info.time?.created) || 0,
+      tools,
+    });
+  }
+  return output;
+}
+
+/**
+ * Import the sessions of a live OpenCode server into the shared index. Only
+ * top-level sessions updated recently in this workspace are read, and only when
+ * they changed, so a busy server is never polled in a loop. Best-effort.
+ */
+async function importOpenCodeSessions(state, { projectId, source, runner, workspace, matchDirs = [], limit = 6 }) {
+  if (!state?.ready || !state.baseUrl) return 0;
+  let imported = 0;
+  try {
+    const list = await ocFetch(state, "/session");
+    if (!Array.isArray(list)) return 0;
+    const cutoff = Date.now() - 21 * 24 * 60 * 60 * 1000;
+    const dirs = matchDirs.filter(Boolean);
+    const recent = list
+      .filter((session) => session && !session.parentID)
+      .filter((session) => Number(session.time?.updated || session.time?.created || 0) >= cutoff)
+      .filter(
+        (session) =>
+          !session.directory || !dirs.length || dirs.some((dir) => sameFsPath(session.directory, dir)),
+      )
+      .sort((a, b) => Number(b.time?.updated || 0) - Number(a.time?.updated || 0))
+      .slice(0, Math.max(1, limit));
+    for (const session of recent) {
+      const id = `${source}:${session.id}`;
+      const updatedAt = Number(session.time?.updated || 0) || Date.now();
+      const existing = agentBus.getSession(id);
+      if (existing && Number(existing.updatedAt) >= updatedAt) continue;
+      const messages = await ocFetch(state, `/session/${session.id}/message?limit=80`).catch(() => null);
+      const normalized = normalizeOpenCodeMessages(messages);
+      if (!normalized.length) continue;
+      agentBus.upsertSession({
+        id,
+        source,
+        runner,
+        projectId,
+        workspace,
+        sessionId: session.id,
+        title: session.title || "OpenCode session",
+        model: session.model?.modelID || "",
+        createdAt: Number(session.time?.created) || updatedAt,
+        updatedAt,
+        messages: normalized,
+      });
+      imported += 1;
+    }
+  } catch (error) {
+    log("warning", "agents", "opencode session import failed", { source, message: error.message });
+  }
+  return imported;
+}
+
+/** Parse one Claude CLI JSONL transcript into the shared message shape. */
+function parseClaudeTranscript(raw) {
+  const messages = [];
+  let cwd = "";
+  let model = "";
+  let title = "";
+  let sessionId = "";
+  for (const line of String(raw || "").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let entry = null;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.cwd) cwd = String(entry.cwd);
+    if (entry.sessionId) sessionId = String(entry.sessionId);
+    if (entry.type === "summary" && entry.summary) title = String(entry.summary);
+    const role = entry.type === "assistant" ? "assistant" : entry.type === "user" ? "user" : "";
+    if (!role) continue;
+    const content = entry.message?.content;
+    const texts = Array.isArray(content)
+      ? content.filter((part) => part?.type === "text").map((part) => String(part.text || ""))
+      : typeof content === "string"
+        ? [content]
+        : [];
+    const joined = texts.join("\n").trim();
+    if (!joined) continue;
+    if (role === "user" && /<command-name>|<local-command|system-reminder|tool_result/i.test(joined)) continue;
+    if (!model && entry.message?.model) model = String(entry.message.model);
+    messages.push({
+      role,
+      text: joined.slice(0, 1400),
+      at: Date.parse(entry.timestamp) || 0,
+      tools: [],
+    });
+  }
+  if (!title) {
+    const firstUser = messages.find((message) => message.role === "user");
+    title = firstUser ? firstUser.text.slice(0, 80) : "Claude session";
+  }
+  return { cwd, model, title, sessionId, messages };
+}
+
+/** Import recent Claude CLI sessions that belong to this workspace. */
+async function importClaudeSessions({ projectId, workspace, limit = 8 }) {
+  let imported = 0;
+  try {
+    const root = path.join(os.homedir(), ".claude", "projects");
+    if (!fssync.existsSync(root)) return 0;
+    const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    const files = [];
+    for (const folder of await fs.readdir(root).catch(() => [])) {
+      const dir = path.join(root, folder);
+      const stat = await fs.stat(dir).catch(() => null);
+      if (!stat?.isDirectory()) continue;
+      for (const name of await fs.readdir(dir).catch(() => [])) {
+        if (!name.endsWith(".jsonl")) continue;
+        const file = path.join(dir, name);
+        const fileStat = await fs.stat(file).catch(() => null);
+        if (!fileStat || fileStat.mtimeMs < cutoff) continue;
+        files.push({ file, mtime: fileStat.mtimeMs });
+      }
+    }
+    files.sort((a, b) => b.mtime - a.mtime);
+    for (const item of files.slice(0, Math.max(1, limit))) {
+      const id = `claude:${path.basename(item.file, ".jsonl")}`;
+      const existing = agentBus.getSession(id);
+      if (existing && Number(existing.updatedAt) >= item.mtime) continue;
+      const raw = await fs.readFile(item.file, "utf8").catch(() => "");
+      if (!raw) continue;
+      const parsed = parseClaudeTranscript(raw);
+      if (!parsed.messages.length) continue;
+      if (workspace && parsed.cwd && !sameFsPath(parsed.cwd, workspace)) continue;
+      agentBus.upsertSession({
+        id,
+        source: "claude-cli",
+        runner: "claude",
+        projectId,
+        workspace: parsed.cwd || workspace,
+        sessionId: parsed.sessionId || path.basename(item.file, ".jsonl"),
+        title: parsed.title,
+        model: parsed.model,
+        createdAt: parsed.messages[0]?.at || item.mtime,
+        updatedAt: item.mtime,
+        messages: parsed.messages,
+      });
+      imported += 1;
+    }
+  } catch (error) {
+    log("warning", "agents", "claude session import failed", { message: error.message });
+  }
+  return imported;
+}
+
+const OPENCODE_DESKTOP_EXPORT = path.join(APP_ROOT, "scripts", "opencode-db-export.mjs");
+
+function runNodeExporter(scriptPath, args, timeout = 25000) {
+  return new Promise((resolve) => {
+    if (!fssync.existsSync(scriptPath)) return resolve(null);
+    // Prefer the app's own runtime (Electron as Node) so the exporter works on
+    // machines without Node on PATH, then fall back to a system node.
+    const attempts = [];
+    if (process.versions.electron) {
+      attempts.push({ command: process.execPath, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
+    }
+    attempts.push({ command: process.execPath, env: process.env });
+    attempts.push({ command: "node", env: process.env });
+    const run = (index) => {
+      const attempt = attempts[index];
+      if (!attempt) return resolve(null);
+      try {
+        execFile(
+          attempt.command,
+          [scriptPath, ...args],
+          { timeout, maxBuffer: 24 * 1024 * 1024, windowsHide: true, env: attempt.env },
+          (error, stdout) => {
+            if (error) return run(index + 1);
+            try {
+              resolve(JSON.parse(String(stdout || "[]")));
+            } catch {
+              resolve(null);
+            }
+          },
+        );
+      } catch {
+        run(index + 1);
+      }
+    };
+    run(0);
+  });
+}
+
+/**
+ * Link the standalone OpenCode app / CLI history (the "DeepSeek harness"
+ * sessions) through a read-only exporter. That database can be very large, so
+ * the exporter runs in a separate Node process with a timeout and returns only
+ * the newest sessions for this workspace.
+ */
+async function importOpenCodeDesktopSessions({ projectId, workspace, limit = 3 }) {
+  if (!workspace) return 0;
+  const dbPath = path.join(os.homedir(), ".local", "share", "opencode", "opencode.db");
+  if (!fssync.existsSync(dbPath)) return 0;
+  const rows = await runNodeExporter(OPENCODE_DESKTOP_EXPORT, [
+    "--db",
+    dbPath,
+    "--workspace",
+    workspace,
+    "--limit",
+    String(Math.max(1, limit)),
+    "--maxAgeDays",
+    "21",
+  ]);
+  if (!Array.isArray(rows)) return 0;
+  let imported = 0;
+  for (const row of rows.slice(0, limit)) {
+    if (!row?.id || !Array.isArray(row.messages) || !row.messages.length) continue;
+    const id = `opencode-desktop:${row.id}`;
+    const existing = agentBus.getSession(id);
+    if (existing && Number(existing.updatedAt) >= Number(row.updatedAt || 0)) continue;
+    agentBus.upsertSession({
+      id,
+      source: "opencode-desktop",
+      runner: "opencode",
+      projectId,
+      workspace: row.directory || workspace,
+      sessionId: row.id,
+      title: row.title || "OpenCode session",
+      model: row.model || "",
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      messages: row.messages,
+    });
+    imported += 1;
+  }
+  return imported;
+}
+
+let agentSyncRunning = false;
+async function syncAgentSessions({ reason = "timer", projectId = "" } = {}) {
+  if (agentSyncRunning) return { ok: true, imported: 0, skipped: "already running" };
+  agentSyncRunning = true;
+  let imported = 0;
+  try {
+    for (const [id, state] of codingServers) {
+      if (projectId && id !== projectId) continue;
+      if (!state?.ready) continue;
+      imported += await importOpenCodeSessions(state, {
+        projectId: id,
+        source: "coding-panel",
+        runner: "opencode",
+        workspace: state.root,
+        matchDirs: [codingWorkspaceDir(id), state.root],
+        limit: 6,
+      });
+      imported += await importClaudeSessions({ projectId: id, workspace: state.root, limit: 8 });
+      imported += await importOpenCodeDesktopSessions({ projectId: id, workspace: state.root, limit: 3 });
+    }
+    for (const [id, state] of ocServers) {
+      if (projectId && id !== projectId) continue;
+      if (!state?.ready) continue;
+      imported += await importOpenCodeSessions(state, {
+        projectId: id,
+        source: "opencode-panel",
+        runner: "opencode",
+        workspace: state.workspace,
+        matchDirs: [state.workspace, agentWorkspace(id)],
+        limit: 4,
+      });
+    }
+    if (imported) log("info", "agents", "linked sessions imported", { reason, imported });
+  } catch (error) {
+    log("warning", "agents", "session sync failed", { reason, message: error.message });
+  } finally {
+    agentSyncRunning = false;
+  }
+  return { ok: true, imported };
+}
+
+let agentSyncTimer = null;
+function scheduleAgentSessionSync() {
+  if (agentSyncTimer) return;
+  agentSyncTimer = setInterval(() => {
+    void syncAgentSessions({ reason: "timer" });
+  }, 5 * 60 * 1000);
+  agentSyncTimer.unref?.();
+  const boot = setTimeout(() => {
+    void syncAgentSessions({ reason: "boot" });
+  }, 15000);
+  boot.unref?.();
+}
+
+app.post("/api/agents/heartbeat", (req, res) => {
+  if (!agentBridgeAuthed(req, res)) return;
+  const body = req.body || {};
+  const agent = agentBus.heartbeat({
+    id: body.agentId,
+    projectId: body.projectId,
+    workspace: body.workspace,
+    channel: body.channel,
+    runner: body.runner,
+    model: body.model,
+    title: body.title,
+    sessionId: body.sessionId,
+    status: body.status,
+    tool: body.tool,
+    summary: body.summary,
+    paths: body.paths,
+  });
+  if (!agent) return res.status(400).json({ ok: false, error: "agentId and projectId are required" });
+  res.json({
+    ok: true,
+    agent,
+    conflicts: agentBus.conflicts(agent.projectId, agent.id, Array.isArray(body.paths) ? body.paths : []),
+    notes: agentBus.notesFor(agent.projectId, { limit: 6, includeAddressedTo: agent.id }),
+  });
+});
+
+app.post("/api/agents/status", (req, res) => {
+  if (!agentBridgeAuthed(req, res)) return;
+  const body = req.body || {};
+  const options = {
+    projectId: body.projectId,
+    workspace: body.workspace,
+    agentId: body.agentId,
+    query: String(body.query || ""),
+    freshMs: Math.max(60000, Math.min(120, Number(body.freshMinutes) || 12) * 60000),
+  };
+  const snapshot = agentBus.snapshot(options);
+  snapshot.briefing = agentBus.briefing(options).text;
+  res.json(snapshot);
+});
+
+app.post("/api/agents/check", (req, res) => {
+  if (!agentBridgeAuthed(req, res)) return;
+  const body = req.body || {};
+  const paths = Array.isArray(body.paths) ? body.paths : body.path ? [body.path] : [];
+  res.json({
+    ok: true,
+    conflicts: agentBus.conflicts(body.projectId, String(body.agentId || ""), paths),
+  });
+});
+
+app.post("/api/agents/claim", (req, res) => {
+  if (!agentBridgeAuthed(req, res)) return;
+  const body = req.body || {};
+  const result = agentBus.claim({ projectId: body.projectId, agentId: body.agentId, paths: body.paths });
+  res.json({ ok: true, ...result });
+});
+
+app.post("/api/agents/release", (req, res) => {
+  if (!agentBridgeAuthed(req, res)) return;
+  const body = req.body || {};
+  const removed = agentBus.release({ projectId: body.projectId, agentId: body.agentId, paths: body.paths });
+  res.json({ ok: true, released: removed });
+});
+
+app.post("/api/agents/note", (req, res) => {
+  if (!agentBridgeAuthed(req, res)) return;
+  const body = req.body || {};
+  const note = agentBus.postNote({
+    projectId: body.projectId,
+    from: body.agentId,
+    fromTitle: body.title,
+    to: body.to,
+    topic: body.topic,
+    text: body.text,
+    paths: body.paths,
+  });
+  if (!note) return res.status(400).json({ ok: false, error: "text is required" });
+  res.json({ ok: true, note });
+});
+
+app.post("/api/agents/search", (req, res) => {
+  if (!agentBridgeAuthed(req, res)) return;
+  const body = req.body || {};
+  const results = agentBus.searchSessions(String(body.query || ""), {
+    projectId: body.projectId,
+    workspace: body.workspace,
+    exclude: String(body.exclude || ""),
+    limit: Math.max(1, Math.min(10, Number(body.limit) || 5)),
+  });
+  res.json({ ok: true, query: body.query, results, stats: agentBus.sessionStats(body) });
+});
+
+app.post("/api/agents/session", (req, res) => {
+  if (!agentBridgeAuthed(req, res)) return;
+  const record = agentBus.getSession(String(req.body?.id || ""));
+  if (!record) return res.status(404).json({ ok: false, error: "Session is not in the linked index." });
+  res.json({
+    ok: true,
+    session: {
+      id: record.id,
+      source: record.source,
+      runner: record.runner,
+      title: record.title,
+      workspace: record.workspace,
+      model: record.model,
+      updatedAt: record.updatedAt,
+      messages: record.messages,
+    },
+  });
+});
+
+app.post("/api/agents/sync", async (req, res) => {
+  if (!agentBridgeAuthed(req, res)) return;
+  const projectId = String(req.body?.projectId || "");
+  const workspace = String(req.body?.workspace || "");
+  const result = await syncAgentSessions({ reason: "tool", projectId });
+  // The MCP caller knows its workspace even when no OpenCode server is
+  // connected (console/CLI sessions), so link Claude and desktop OpenCode
+  // history directly in that case too.
+  let extra = 0;
+  if (workspace) {
+    extra += await importClaudeSessions({ projectId, workspace, limit: 6 });
+    extra += await importOpenCodeDesktopSessions({ projectId, workspace, limit: 4 });
+  }
+  if (extra) result.imported = Number(result.imported || 0) + extra;
+  res.json({ ...result, stats: agentBus.sessionStats(req.body || {}) });
+});
+
+// External agents (for example a DeepSeek harness running its own loop) can
+// publish a transcript into the same searchable index.
+app.post("/api/agents/ingest", (req, res) => {
+  if (!agentBridgeAuthed(req, res)) return;
+  const body = req.body || {};
+  const record = agentBus.upsertSession({
+    id: String(body.id || "").trim() || `${body.source || "external"}:${body.sessionId || Date.now().toString(36)}`,
+    source: body.source,
+    runner: body.runner,
+    projectId: body.projectId,
+    workspace: body.workspace,
+    sessionId: body.sessionId,
+    title: body.title,
+    model: body.model,
+    createdAt: body.createdAt,
+    updatedAt: body.updatedAt,
+    messages: body.messages,
+  });
+  if (!record) return res.status(400).json({ ok: false, error: "A session needs at least one user or assistant message." });
+  res.json({ ok: true, session: { id: record.id, messageCount: record.messageCount } });
+});
+
+app.post("/api/agents/unregister", (req, res) => {
+  if (!agentBridgeAuthed(req, res)) return;
+  agentBus.unregister(String(req.body?.agentId || ""));
+  res.json({ ok: true });
+});
+
+// The renderer can read the live picture without the bridge token.
+app.get("/api/agents", (req, res) => {
+  const projectId = String(req.query.projectId || "");
+  const workspace = String(req.query.workspace || "");
+  const snapshot = agentBus.snapshot({ projectId, workspace, freshMs: 12 * 60000 });
+  res.json({ ...snapshot, briefing: agentBus.briefing({ projectId, workspace }).text });
+});
 
 /* ------------------------------------------------------------------ */
 /* MCP bridge                                                          */
@@ -17203,16 +18283,9 @@ app.post("/api/bridge/tool", async (req, res) => {
     }
   }
   const toolName = String(name || "").replace(/^twix_/, "");
-  // Mirror this MCP tool call into the app so the AI engine panel shows live
-  // external tool activity (Claude/OpenCode running through the console).
-  broadcastApproval(projectId, { type: "coding.external.tool", name: toolName, status: "running", projectId });
+  // Panel mirroring is reported by the MCP servers themselves through
+  // POST /api/ai-activity, so bridge calls are not counted twice here.
   res.on("finish", () => {
-    broadcastApproval(projectId, {
-      type: "coding.external.tool",
-      name: toolName,
-      status: res.statusCode >= 400 ? "error" : "done",
-      projectId,
-    });
     if (
       res.statusCode < 400 &&
       /write|delete|remove|move|rename|create|mkdir|run_command|download|export|copy|edit/i.test(toolName)
@@ -17442,6 +18515,8 @@ const httpServer = server.listen(PORT, "127.0.0.1", () => {
   console.log(`Data directory: ${DATA_DIR}`);
   console.log(`MCP bridge: ${MCP_SERVER}`);
   if (!SERVE_DIST) console.log(`Open the Vite dev server (usually http://localhost:5173)`);
+  // Link OpenCode/Claude sessions into the shared agent index in the background.
+  scheduleAgentSessionSync();
 });
 // The renderer and the coding agent keep pooled sockets to this server. With
 // Node's 5s keep-alive default a recycled socket surfaces as ECONNRESET, and

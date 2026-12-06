@@ -25,6 +25,31 @@ function bridgeToken() {
 }
 const BRIDGE_TOKEN = bridgeToken();
 const PROJECT_ID = process.env.TWIX_PROJECT_ID || "";
+const RUNNER = process.env.TWIX_CODING_RUNNER || "";
+const RUN_ID =
+  process.env.TWIX_CODING_RUN_ID ||
+  "run_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
+/*
+ * Mirror every scene tool call into the 3D AI panel (and any other applet that
+ * lists 3d activity) so a console session is visible live. Best-effort: a
+ * failure to report never blocks the tool itself.
+ */
+async function reportSceneActivity(entry) {
+  if (!BRIDGE_URL) return;
+  try {
+    await fetch(`${BRIDGE_URL}/api/ai-activity`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        token: bridgeToken(),
+        projectId: PROJECT_ID,
+        ...entry,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch {}
+}
 
 const server = new Server(
   {
@@ -48,6 +73,34 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
+  const startedAt = Date.now();
+  void reportSceneActivity({ panel: "3d", tool: name, status: "running", runner: RUNNER, runId: RUN_ID });
+  let result;
+  try {
+    result = await runSceneTool(name, args || {});
+  } catch (error) {
+    result = {
+      content: [{ type: "text", text: JSON.stringify({ ok: false, error: error.message }) }],
+      isError: true,
+    };
+  }
+  const payload = result && result.structuredContent ? result.structuredContent : null;
+  const failed = Boolean(result && (result.isError || (payload && payload.ok === false)));
+  void reportSceneActivity({
+    panel: "3d",
+    tool: name,
+    runner: RUNNER,
+    runId: RUN_ID,
+    status: failed ? "error" : "done",
+    summary:
+      payload && payload.ok !== false ? String(payload.summary || payload.path || "").slice(0, 200) : "",
+    error: failed ? String((payload && payload.error) || "") : "",
+    ms: Date.now() - startedAt,
+  });
+  return result;
+});
+
+async function runSceneTool(name, args) {
   const tool = tools.find((t) => t.name === name);
   if (!tool) {
     return {
@@ -112,7 +165,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       isError: true,
     };
   }
-});
+}
 
 const transport = new StdioServerTransport();
 await server.connect(transport);

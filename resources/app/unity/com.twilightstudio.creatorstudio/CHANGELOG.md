@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0
+
+- Presence got the Halo-style treatment: every synced member now renders as a
+  glowing orb with an orbiting ring and their Creator Studio name floating above
+  their head, drawn through geometry so it reads like a forge-mode player tag.
+- The orb sits above the member's reported head position and bobs gently while
+  the session is live.
+- New Game view overlay (`CreatorStudioPresenceOverlay`) draws the same orb and
+  name tag on top of the game camera while playing the synced project.
+- `/state` now reports the game camera position (`gameCameraX/Y/Z`,
+  `gameCameraValid`) and the live `presenceCount`, so the app can send the
+  correct head position whether the member is editing or running the project.
+- Real Unity console capture: `GET /console` returns the recent console entries
+  (level, message, stack, timestamp) and `clear_console` empties the buffer, so
+  the app can sync compile errors, runtime exceptions and warnings across the
+  session.
+
+## 0.2.2
+
+- Collaboration rooms attach this package and write `CreatorStudioCollab.json`
+  next to the project so a downloaded session knows which room it belongs to.
+
 ## 0.2.1
 
 - Scene view orbit now uses standard camera-orbit directions around the pivot.
