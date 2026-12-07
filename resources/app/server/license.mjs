@@ -26,6 +26,9 @@ const NETWORK_TIMEOUT_MS = 12000;
 
 let cachedToken = "";
 let cachedTokenAt = 0;
+// One-request licence state cache: a burst of UI calls costs one tunnel request.
+const STATE_TTL_MS = 5 * 60 * 1000;
+let stateCache = { key: "", at: 0, value: null };
 
 function nowIso() {
   return new Date().toISOString();
@@ -415,6 +418,79 @@ export function createLicenseService({ dataDir, documentsDir }) {
     };
   }
 
+  async function state() {
+    const stored = await readLicense();
+    if (!stored) {
+      return { licensed: false, status: "inactive", revoked: false, checkedAt: nowIso() };
+    }
+    const key = normalizeKey(stored.key);
+    if (stateCache.value && stateCache.key === key && Date.now() - stateCache.at < STATE_TTL_MS) {
+      return { ...stateCache.value, cachedAnswer: true };
+    }
+    let answer;
+    try {
+      const res = await fetchWithTimeout(
+        `${SERVER_URL}/api/license/state?key=${encodeURIComponent(key)}`,
+        { headers: { "ngrok-skip-browser-warning": "true", "cache-control": "no-store" } },
+      );
+      if (res.status === 404) {
+        // Older bot builds do not have the one-request endpoint yet: fall back to
+        // the heavier lookup (login + table) so enforcement still works.
+        const record = await findLicense(key);
+        answer = { s: !record ? "x" : String(record.status || "active").toLowerCase() === "active" ? "a" : "r" };
+      } else {
+        if (!res.ok) throw new Error(`licence state ${res.status}`);
+        answer = await res.json();
+      }
+    } catch (error) {
+      return {
+        licensed: true,
+        status: "cached",
+        unreachable: true,
+        revoked: false,
+        detail: String(error?.message || error),
+        checkedAt: nowIso(),
+      };
+    }
+    const checkedAt = nowIso();
+    const single = String(answer?.s || "?");
+    let value;
+    if (single === "a") {
+      value = { licensed: true, status: "active", revoked: false, reason: "License active.", checkedAt };
+    } else if (single === "r") {
+      value = {
+        licensed: false,
+        status: "revoked",
+        revoked: true,
+        reason: "This product key is no longer active. It is tied to your Discord membership.",
+        checkedAt,
+      };
+    } else if (single === "x") {
+      value = {
+        licensed: false,
+        status: "invalid",
+        revoked: true,
+        reason: "This product key is no longer on the license server.",
+        checkedAt,
+      };
+    } else {
+      value = {
+        licensed: true,
+        status: "cached",
+        unreachable: true,
+        revoked: false,
+        detail: `unexpected licence state answer: ${single}`,
+        checkedAt,
+      };
+    }
+    stateCache = { key, at: Date.now(), value };
+    return value;
+  }
+
+  async function heartbeat() {
+    return state();
+  }
+
   async function activate(inputKey) {
     const key = normalizeKey(inputKey);
     if (!key) {
@@ -545,5 +621,5 @@ export function createLicenseService({ dataDir, documentsDir }) {
     return { ok: true, status: current };
   }
 
-  return { status, activate, clearLicense };
+  return { status, heartbeat, activate, clearLicense };
 }

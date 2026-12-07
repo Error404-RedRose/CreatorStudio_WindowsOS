@@ -591,6 +591,8 @@ async function createWindow() {
   }
   showMainWindow();
 
+  startLicenseEnforcement();
+
   mainWindow.on("closed", () => {
     if (overlayTimer) clearInterval(overlayTimer);
     overlayTimer = null;
@@ -598,6 +600,61 @@ async function createWindow() {
     overlayWindow = null;
     mainWindow = null;
   });
+}
+
+/* ------------------------------------------------------------------ *
+ * Licence enforcement (metered-tunnel budget)
+ *
+ * A product key is a Discord membership, not a purchase: leaving the server
+ * revokes it on the licence server. Checking that costs one HTTP request
+ * through a free ngrok tunnel that allows 20,000 a month, so this does NOT
+ * poll on a timer: it checks once at boot, on every window focus (debounced),
+ * and every 30 minutes only while the window is in the foreground. A member
+ * who launches the app four times a day costs about four requests.
+ *
+ * A definite "revoked" closes the instance so the next launch lands on the
+ * product-key screen. An unreachable server is not a revocation.
+ * ------------------------------------------------------------------ */
+let licenseWatch = null;
+let licenseLastCheck = 0;
+const LICENSE_CHECK_MS = 30 * 60 * 1000;
+const LICENSE_MIN_GAP_MS = 5 * 60 * 1000;
+
+async function checkLicence(reason) {
+  const now = Date.now();
+  if (now - licenseLastCheck < LICENSE_MIN_GAP_MS) return;
+  licenseLastCheck = now;
+  try {
+    const response = await fetch(`http://127.0.0.1:${serverPort}/api/license/heartbeat`, {
+      headers: { "cache-control": "no-store" },
+    });
+    if (!response.ok) return;
+    const status = await response.json();
+    if (status.status === "inactive") return;   // never activated; the UI gates that already
+    if (status.unreachable) return;             // offline is not an offence
+    if (status.revoked === true || status.licensed === false) {
+      mainLog("warn", "license", "licence no longer active - closing this instance", {
+        via: reason,
+        status: status.status,
+        reason: status.reason || "",
+      });
+      setTimeout(() => app.exit(0), 300);
+    }
+  } catch {
+    /* backend not up yet, or already shutting down */
+  }
+}
+
+function startLicenseEnforcement() {
+  if (licenseWatch) return;
+  setTimeout(() => checkLicence("boot"), 20000);
+  licenseWatch = setInterval(() => {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()) checkLicence("tick");
+  }, LICENSE_CHECK_MS);
+  if (typeof licenseWatch.unref === "function") licenseWatch.unref();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.on("focus", () => checkLicence("focus"));
+  }
 }
 
 function fillWindow() {

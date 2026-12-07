@@ -4106,6 +4106,28 @@ app.post("/api/license/refresh", async (req, res) => {
   }
 });
 
+/**
+ * Enforcement heartbeat. The Electron shell polls this every few seconds; a
+ * definite `revoked: true` means the key is no longer active on the licence
+ * server (left the Discord, role removed, key deleted) and the app is closed so
+ * the next launch lands on the product-key screen. `unreachable: true` is not an
+ * offence - it is just no network - and never terminates anything.
+ */
+app.get("/api/license/heartbeat", async (req, res) => {
+  try {
+    res.set("Cache-Control", "no-store");
+    res.json(await licenseService.heartbeat());
+  } catch (error) {
+    res.status(500).json({
+      licensed: false,
+      status: "error",
+      revoked: false,
+      reason: error?.message || "License heartbeat failed.",
+      checkedAt: new Date().toISOString(),
+    });
+  }
+});
+
 app.get("/api/speech/status", (req, res) => {
   try {
     res.set("Cache-Control", "no-store");
