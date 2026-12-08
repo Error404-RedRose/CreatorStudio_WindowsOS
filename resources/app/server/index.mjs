@@ -7306,6 +7306,34 @@ async function chatServerToken(force = false) {
   );
 }
 
+// Conditional GETs for the studio cloud.
+//
+// The member roster pulls the whole profiles table, and two base64 avatars are
+// 135 KB of its 137 KB. Polled every 20 seconds per open applet that is roughly
+// 600 MB a day - most of the free tunnel's monthly allowance - so the cloud now
+// answers 304 when nothing changed, and this cache turns that into zero bytes.
+const CHAT_GET_CACHE = new Map();
+const CHAT_GET_CACHE_MAX = 64;
+
+function chatCacheGet(key) {
+  const entry = CHAT_GET_CACHE.get(key);
+  if (!entry) return null;
+  // Refresh the insertion order so the least recently used entry is dropped.
+  CHAT_GET_CACHE.delete(key);
+  CHAT_GET_CACHE.set(key, entry);
+  return entry;
+}
+
+function chatCacheSet(key, entry) {
+  CHAT_GET_CACHE.delete(key);
+  CHAT_GET_CACHE.set(key, entry);
+  while (CHAT_GET_CACHE.size > CHAT_GET_CACHE_MAX) {
+    const oldest = CHAT_GET_CACHE.keys().next().value;
+    if (oldest === undefined) break;
+    CHAT_GET_CACHE.delete(oldest);
+  }
+}
+
 async function chatServerFetch(pathname, options = {}) {
   const base = await resolveChatBase();
   if (!base) {
@@ -7313,13 +7341,17 @@ async function chatServerFetch(pathname, options = {}) {
       "The chat cloud is unreachable: " + (chatEndpointState.error || "no endpoint answered") + ".",
     );
   }
+  const method = String(options.method || "GET").toUpperCase();
+  const cacheKey = method === "GET" ? pathname : "";
+  const cached = cacheKey ? chatCacheGet(cacheKey) : null;
   let token = await chatServerToken();
   const call = (bearer) =>
     fetch(base + pathname, {
-      method: options.method || "GET",
+      method,
       headers: {
         "Content-Type": "application/json",
         "ngrok-skip-browser-warning": "true",
+        ...(cached?.etag ? { "If-None-Match": cached.etag } : {}),
         ...(bearer ? { Authorization: "Bearer " + bearer } : {}),
       },
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
@@ -7330,8 +7362,16 @@ async function chatServerFetch(pathname, options = {}) {
     token = await chatServerToken(true);
     response = await call(token);
   }
+  if (response.status === 304 && cached) {
+    cached.at = Date.now();
+    return cached.data;
+  }
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data?.error || "Chat server HTTP " + response.status);
+  if (cacheKey) {
+    const etag = response.headers.get("etag") || "";
+    chatCacheSet(cacheKey, { etag, data, at: Date.now() });
+  }
   return data;
 }
 

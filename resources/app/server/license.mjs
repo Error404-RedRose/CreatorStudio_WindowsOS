@@ -35,6 +35,30 @@ const NETWORK_TIMEOUT_MS = 12000;
 
 let cachedToken = "";
 let cachedTokenAt = 0;
+// Conditional GET cache: the licence table is 11 KB and it is read on every
+// launch, focus and heartbeat. The cloud answers 304 when nothing changed, so a
+// repeated check costs a few hundred bytes instead of the whole table.
+const GET_CACHE = new Map();
+const GET_CACHE_MAX = 16;
+
+function getCacheRead(pathname) {
+  const entry = GET_CACHE.get(pathname);
+  if (!entry) return null;
+  GET_CACHE.delete(pathname);
+  GET_CACHE.set(pathname, entry);
+  return entry;
+}
+
+function getCacheWrite(pathname, entry) {
+  GET_CACHE.delete(pathname);
+  GET_CACHE.set(pathname, entry);
+  while (GET_CACHE.size > GET_CACHE_MAX) {
+    const oldest = GET_CACHE.keys().next().value;
+    if (oldest === undefined) break;
+    GET_CACHE.delete(oldest);
+  }
+}
+
 // One-request licence state cache: a burst of UI calls costs one tunnel request.
 const STATE_TTL_MS = 5 * 60 * 1000;
 let stateCache = { key: "", at: 0, value: null };
@@ -292,11 +316,14 @@ export function createLicenseService({ dataDir, documentsDir, resolveBase }) {
   async function request(pathname, options = {}, retry = true) {
     const base = await serverBase();
     const token = await login();
+    const method = String(options.method || "GET").toUpperCase();
+    const cached = method === "GET" ? getCacheRead(pathname) : null;
     const res = await fetchWithTimeout(`${base}${pathname}`, {
       ...options,
       headers: {
         "Content-Type": "application/json",
         "ngrok-skip-browser-warning": "true",
+        ...(cached?.etag ? { "If-None-Match": cached.etag } : {}),
         ...(options.headers || {}),
         Authorization: `Bearer ${token}`,
       },
@@ -307,12 +334,19 @@ export function createLicenseService({ dataDir, documentsDir, resolveBase }) {
       tokenBase = "";
       return request(pathname, options, false);
     }
+    if (res.status === 304 && cached) {
+      cached.at = Date.now();
+      return cached.data;
+    }
     const text = await res.text();
     if (!res.ok) {
       throw new Error(`License server error (${res.status}): ${text.slice(0, 200)}`);
     }
     try {
-      return JSON.parse(text);
+      const data = JSON.parse(text);
+      const etag = res.headers.get("etag") || "";
+      if (method === "GET") getCacheWrite(pathname, { etag, data, at: Date.now() });
+      return data;
     } catch {
       throw new Error("License server returned invalid JSON.");
     }
