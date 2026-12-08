@@ -17,12 +17,43 @@ const DEFAULTS = {
   remoteToken: process.env.TWIX_REMOTE_TOKEN || "17f2df61784db495cf221068f4bf328c",
 };
 
+// The free ngrok host this panel was written against ran out of its monthly
+// request quota, so treating it as a real address meant every admin call died
+// with 403 ERR_NGROK_727. It is now only a fallback: anything else the operator
+// saved in server-control.json is still honoured exactly as typed.
+const LEGACY_BASE_URL = "https://spearhead-versus-stimulant.ngrok-free.dev";
 const TOKEN_TTL_MS = 10 * 60_000;
+const BASE_TTL_MS = 60 * 1000;
 
-export function createServerControl({ dataDir, log = () => null }) {
+export function createServerControl({ dataDir, log = () => null, resolveBase }) {
   const configFile = path.join(dataDir, "server-control.json");
   let configCache = null;
   let tokenCache = null;
+  let dynamicBase = "";
+  let dynamicBaseAt = 0;
+
+  /**
+   * Address the admin API is actually dialled on. A URL the operator chose wins;
+   * the legacy ngrok default is replaced by the runtime-resolved cloud endpoint
+   * the app already uses for chat and licensing.
+   */
+  async function controlBase(config) {
+    const configured = cleanUrl(config.baseUrl);
+    if (configured && configured !== LEGACY_BASE_URL) return configured;
+    if (typeof resolveBase === "function") {
+      if (dynamicBase && Date.now() - dynamicBaseAt < BASE_TTL_MS) return dynamicBase;
+      try {
+        const found = cleanUrl(await resolveBase());
+        if (/^https?:\/\//i.test(found)) {
+          dynamicBase = found;
+          dynamicBaseAt = Date.now();
+          return found;
+        }
+      } catch {}
+    }
+    if (dynamicBase) return dynamicBase;
+    return configured || LEGACY_BASE_URL;
+  }
 
   const cleanUrl = (value) => String(value || "").trim().replace(/\/+$/, "");
 
@@ -66,13 +97,14 @@ export function createServerControl({ dataDir, log = () => null }) {
 
   async function rawRequest(pathname, { method = "GET", body, timeout = 25000, token = "" } = {}) {
     const config = await loadConfig();
+    const base = await controlBase(config);
     const headers = {
       "Content-Type": "application/json",
       "ngrok-skip-browser-warning": "true",
     };
     if (config.remoteToken) headers["X-Remote-Token"] = config.remoteToken;
     if (token) headers.Authorization = "Bearer " + token;
-    const response = await fetch(config.baseUrl + pathname, {
+    const response = await fetch(base + pathname, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),

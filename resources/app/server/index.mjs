@@ -135,7 +135,15 @@ const DOCUMENTS_DIR = process.env.TWIX_DOCUMENTS_DIR || path.join(os.homedir(), 
 const GLOBAL_DATA_DIR = path.join(DOCUMENTS_DIR, "3D Creator Studio");
 const DATA_DIR = process.env.TWIX_DATA_DIR || GLOBAL_DATA_DIR;
 const aiKeyVault = createAiKeyVault({ dataDir: DATA_DIR });
-const licenseService = createLicenseService({ dataDir: DATA_DIR, documentsDir: GLOBAL_DATA_DIR });
+const licenseService = createLicenseService({
+  dataDir: DATA_DIR,
+  documentsDir: GLOBAL_DATA_DIR,
+  // Activation and licence checks ride the same runtime-resolved cloud endpoint
+  // as Chat/Hub, so a rotated tunnel or a metered host that hits its quota never
+  // looks like a dead licence server again. The resolver is a hoisted function
+  // declaration further down this module; it is only called at request time.
+  resolveBase: (force) => resolveChatBase(force),
+});
 const speechService = createSpeechService({
   dataDir: DATA_DIR,
   getConfig: async () => {
@@ -158,7 +166,13 @@ const speechService = createSpeechService({
   },
 });
 const collabService = createCollabService({ dataDir: DATA_DIR, appRoot: APP_ROOT, log });
-const serverControl = createServerControl({ dataDir: DATA_DIR, log });
+const serverControl = createServerControl({
+  dataDir: DATA_DIR,
+  log,
+  // The admin panel rides the same resolved cloud endpoint as chat/licensing; a
+  // URL the operator saved in server-control.json still overrides it.
+  resolveBase: (force) => resolveChatBase(force),
+});
 
 // New projects are created here unless the user changed the folder in Settings.
 const PROJECTS_ROOT =

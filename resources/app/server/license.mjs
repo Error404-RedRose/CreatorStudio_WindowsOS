@@ -14,9 +14,18 @@ import {
 
 const APP_SECRET = "TwilightStudio.AI-Creator-Studio.2026.License.v1";
 const MAGIC = Buffer.from("TWIXLIC1");
-const SERVER_URL = (
-  process.env.TWIX_LICENSE_SERVER || "https://spearhead-versus-stimulant.ngrok-free.dev"
-).replace(/\/+$/, "");
+// The licence database lives on the studio's own machine behind a tunnel. A
+// hard-coded free ngrok host used to live here, and its 20,000-request monthly
+// quota ran out, so every activation answered 403 ERR_NGROK_727 and the user was
+// told the licence server could not be reached. The host is resolved at runtime
+// by the same candidate ladder the chat/Hub cloud uses (see server/index.mjs):
+// env override, settings, LAN, the published discovery manifest, last known
+// good, and only then the legacy ngrok host.
+const LEGACY_SERVER_URL = "https://spearhead-versus-stimulant.ngrok-free.dev";
+const ENV_SERVER_URL = String(process.env.TWIX_LICENSE_SERVER || "")
+  .trim()
+  .replace(/\/+$/, "");
+const SERVER_BASE_TTL_MS = 60 * 1000;
 const SERVER_USER = process.env.TWIX_LICENSE_USER || "admin";
 const SERVER_PASS = process.env.TWIX_LICENSE_PASS || "380112";
 const MACHINE_FILE = "license-machine.id";
@@ -113,10 +122,52 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = NETWORK_TIMEOUT_M
   }
 }
 
-export function createLicenseService({ dataDir, documentsDir }) {
+export function createLicenseService({ dataDir, documentsDir, resolveBase }) {
   const licenseDir = documentsDir || dataDir;
   const licensePath = path.join(licenseDir, LICENSE_FILE);
   const machinePath = path.join(licenseDir, MACHINE_FILE);
+
+  let resolvedBase = "";
+  let resolvedBaseAt = 0;
+  let tokenBase = "";
+  let baseProbe = null;
+
+  /**
+   * Active base URL of the licence cloud.
+   *
+   * An explicit TWIX_LICENSE_SERVER always wins so a support case never depends
+   * on discovery. Otherwise the injected resolver - the app's own chat/Hub
+   * endpoint ladder - answers, and the old ngrok host stays as a last resort so
+   * an older deployment keeps working.
+   */
+  async function serverBase(force = false) {
+    if (ENV_SERVER_URL) return ENV_SERVER_URL;
+    const now = Date.now();
+    if (!force && resolvedBase && now - resolvedBaseAt < SERVER_BASE_TTL_MS) {
+      return resolvedBase;
+    }
+    if (typeof resolveBase === "function") {
+      if (!baseProbe) {
+        baseProbe = (async () => {
+          try {
+            const found = String((await resolveBase(force)) || "")
+              .trim()
+              .replace(/\/+$/, "");
+            if (/^https?:\/\//i.test(found)) {
+              resolvedBase = found;
+              resolvedBaseAt = Date.now();
+              return found;
+            }
+          } catch {}
+          return resolvedBase || LEGACY_SERVER_URL;
+        })().finally(() => {
+          baseProbe = null;
+        });
+      }
+      return baseProbe;
+    }
+    return resolvedBase || LEGACY_SERVER_URL;
+  }
 
   async function ensureDir() {
     await fs.mkdir(licenseDir, { recursive: true }).catch(() => {});
@@ -209,10 +260,11 @@ export function createLicenseService({ dataDir, documentsDir }) {
   }
 
   async function login(force = false) {
-    if (!force && cachedToken && Date.now() - cachedTokenAt < TOKEN_TTL_MS) {
+    const base = await serverBase(force);
+    if (!force && cachedToken && tokenBase === base && Date.now() - cachedTokenAt < TOKEN_TTL_MS) {
       return cachedToken;
     }
-    const res = await fetchWithTimeout(`${SERVER_URL}/api/login`, {
+    const res = await fetchWithTimeout(`${base}/api/login`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -233,12 +285,14 @@ export function createLicenseService({ dataDir, documentsDir }) {
     if (!data?.token) throw new Error("License server did not return a token.");
     cachedToken = data.token;
     cachedTokenAt = Date.now();
+    tokenBase = base;
     return cachedToken;
   }
 
   async function request(pathname, options = {}, retry = true) {
+    const base = await serverBase();
     const token = await login();
-    const res = await fetchWithTimeout(`${SERVER_URL}${pathname}`, {
+    const res = await fetchWithTimeout(`${base}${pathname}`, {
       ...options,
       headers: {
         "Content-Type": "application/json",
@@ -250,6 +304,7 @@ export function createLicenseService({ dataDir, documentsDir }) {
     if (res.status === 401 && retry) {
       cachedToken = "";
       cachedTokenAt = 0;
+      tokenBase = "";
       return request(pathname, options, false);
     }
     const text = await res.text();
@@ -429,13 +484,17 @@ export function createLicenseService({ dataDir, documentsDir }) {
     }
     let answer;
     try {
+      const base = await serverBase();
       const res = await fetchWithTimeout(
-        `${SERVER_URL}/api/license/state?key=${encodeURIComponent(key)}`,
+        `${base}/api/license/state?key=${encodeURIComponent(key)}`,
         { headers: { "ngrok-skip-browser-warning": "true", "cache-control": "no-store" } },
       );
-      if (res.status === 404) {
-        // Older bot builds do not have the one-request endpoint yet: fall back to
-        // the heavier lookup (login + table) so enforcement still works.
+      if ([401, 403, 404, 405].includes(res.status)) {
+        // This bot build has no public one-request endpoint: `/api/license/state`
+        // now falls through to the authenticated table route and answers 401, and
+        // older builds answered 404. Either way, take the heavier authenticated
+        // lookup (login + table) so enforcement still works instead of silently
+        // reporting "cached" forever.
         const record = await findLicense(key);
         answer = { s: !record ? "x" : String(record.status || "active").toLowerCase() === "active" ? "a" : "r" };
       } else {
