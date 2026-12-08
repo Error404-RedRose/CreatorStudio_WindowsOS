@@ -4,6 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import os from "node:os";
 import express from "express";
+import { diffManifests } from "./collab-diff.mjs";
 
 const IGNORE_DIRS = new Set([
   ".git",
@@ -76,22 +77,7 @@ async function scanProject(root, { hash = true, maxFiles = 60000 } = {}) {
   return { root: base, generatedAt: new Date().toISOString(), files, totalBytes, count };
 }
 
-function diffManifests(local, remote) {
-  const changed = [];
-  const added = [];
-  const deleted = [];
-  const same = [];
-  for (const [relative, entry] of Object.entries(remote.files || {})) {
-    const mine = local.files?.[relative];
-    if (!mine) added.push(relative);
-    else if ((entry.sha1 && mine.sha1 && entry.sha1 !== mine.sha1) || (!entry.sha1 && entry.size !== mine.size)) changed.push(relative);
-    else same.push(relative);
-  }
-  for (const relative of Object.keys(local.files || {})) {
-    if (!remote.files?.[relative]) deleted.push(relative);
-  }
-  return { changed, added, deleted, same, changedCount: changed.length + added.length, different: changed.length + added.length + deleted.length };
-}
+
 
 export function createCollabService({ dataDir, appRoot, log = () => null }) {
   const collabDir = path.join(dataDir, "collab");
@@ -131,7 +117,10 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
     host: room.host,
     hostUrl: room.hostUrl || "",
     openHouse: !!room.openHouse,
-    token: room.token,
+    // A locked room's token is its password, so it never leaves the host.
+    // Members only learn that the room is locked and have to ask for it.
+    ...(room.locked ? {} : { token: room.token }),
+    locked: Boolean(room.locked),
     root: room.root,
     version: room.version,
     createdAt: room.createdAt,
@@ -154,9 +143,27 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
     return store.rooms.find((room) => room.id === id) || null;
   };
 
+  /* A wrong password is a client mistake, not a host failure, so it carries a
+   * status the routes can forward: the joiner needs to tell "wrong password"
+   * apart from "the host machine is offline". */
+  const lockedError = () => {
+    const error = new Error("Wrong password for this session.");
+    error.status = 403;
+    error.code = "wrong-password";
+    return error;
+  };
+
   const requireRoom = async (id, token) => {
     const room = await getRoom(id);
     if (!room) throw new Error("Collaboration room not found.");
+    if (room.locked) {
+      // Locked rooms have no free pass: an empty code is as wrong as a bad one.
+      const supplied = String(token ?? "");
+      if (!supplied || supplied !== room.token) throw lockedError();
+      return room;
+    }
+    // Unlocked rooms keep the historical behaviour, empty code included, so
+    // existing invite links and invite-code flows keep working.
     if (token && room.token !== token) throw new Error("The invite code is not valid for this room.");
     return room;
   };
@@ -275,16 +282,21 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
     );
   }
 
-  async function createRoom({ root, name, host, hostUrl, openHouse = false }) {
+  async function createRoom({ root, name, host, hostUrl, openHouse = false, password = "" }) {
     if (!root) throw new Error("A Unity project folder is required.");
     const now = new Date().toISOString();
+    // A chosen password becomes the room token, so the host signs its own
+    // session calls with the same secret a member types to get in.
+    const passphrase = String(password || "").trim();
     const room = {
       id: "room_" + Date.now().toString(36) + "_" + crypto.randomBytes(3).toString("hex"),
-      token: crypto.randomBytes(9).toString("base64url"),
+      token: passphrase || crypto.randomBytes(9).toString("base64url"),
       name: String(name || path.basename(root) || "Unity project").slice(0, 80),
       host: String(host || "Host"),
       hostUrl: String(hostUrl || ""),
       openHouse: !!openHouse,
+      locked: Boolean(passphrase),
+      passwordHint: "",
       root: path.resolve(root),
       createdAt: now,
       updatedAt: now,
@@ -326,6 +338,8 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
    * Open-house sessions admit immediately. The host applet watches this list,
    * plays the join chime and can accept or deny from the member wing. */
   async function joinRoom({ id, token, username, projectName = "" }) {
+    // requireRoom rejects a locked room with the wrong password here, before
+    // anything is queued in `requests`, so a bad code never rings the bell.
     const room = await requireRoom(id, token);
     const name = String(username || "Member").slice(0, 40);
     const now = new Date().toISOString();
@@ -598,12 +612,12 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
       await fs.mkdir(path.dirname(target), { recursive: true });
       await fs.writeFile(target, buffer);
       done += 1;
-      onProgress(Math.round((done / Math.max(1, targets.length)) * 100));
+      onProgress(Math.round((done / Math.max(1, targets.length)) * 100), done, targets.length);
     }
     return { downloaded: done, total: targets.length, diff };
   }
 
-  async function pushToRemote({ remoteUrl, roomId, token, root }) {
+  async function pushToRemote({ remoteUrl, roomId, token, root, onProgress = () => null }) {
     const base = String(remoteUrl || "").replace(/\/+$/, "");
     if (!base) throw new Error("The host address is required.");
     const stateResponse = await fetch(base + "/state?roomId=" + encodeURIComponent(roomId) + "&token=" + encodeURIComponent(token), {
@@ -614,7 +628,15 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
     const manifest = state.room?.manifestFull || state.manifest;
     const local = await scanProject(root);
     const diff = diffManifests(local, manifest);
-    const targets = [...diff.changed, ...diff.added];
+    // diffManifests is written from the downloader's point of view: "added"
+    // means the host holds a file this machine does not. Uploading is the
+    // mirror image, so what this machine actually sends is what only it has
+    // ("deleted" in that naming) plus files both have with different bytes.
+    // Using "added" made every push die reading a file that was never local,
+    // which is why a member's changes never reached the host.
+    const targets = [...diff.changed, ...diff.deleted].filter((relative) =>
+      fssync.existsSync(path.join(path.resolve(root), relative.split("/").join(path.sep))),
+    );
     let done = 0;
     for (const relative of targets) {
       const buffer = await fs.readFile(path.join(path.resolve(root), relative.split("/").join(path.sep)));
@@ -631,6 +653,7 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
       });
       if (!response.ok) throw new Error("Could not upload " + relative + " (HTTP " + response.status + ").");
       done += 1;
+      onProgress(Math.round((done / Math.max(1, targets.length)) * 100), done, targets.length);
     }
     return { uploaded: done, total: targets.length, diff };
   }
@@ -640,6 +663,11 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
 
   const tokenOf = (req) => String(req.query.token || req.headers["x-collab-token"] || req.body?.token || "");
 
+  /* Pass a locked-room rejection through with its own status (403) instead of
+   * flattening every failure into the route's default code. */
+  const failWith = (res, error, fallback) =>
+    res.status(Number(error?.status) || fallback).json({ error: error.message });
+
   remoteRouter.get("/ping", (req, res) => res.json({ ok: true, app: "Creator Studio Collab", port: COLLAB_PORT }));
 
   remoteRouter.get("/state", async (req, res) => {
@@ -647,7 +675,7 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
       const room = await requireRoom(String(req.query.roomId || ""), tokenOf(req));
       res.json({ ok: true, room: { ...publicRoom(room), manifestFull: room.manifest } });
     } catch (error) {
-      res.status(404).json({ error: error.message });
+      failWith(res, error, 404);
     }
   });
 
@@ -659,7 +687,7 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
       if (!fssync.existsSync(target)) return res.status(404).json({ error: "File not found" });
       res.sendFile(target, { dotfiles: "allow" });
     } catch (error) {
-      res.status(400).json({ error: error.message });
+      failWith(res, error, 400);
     }
   });
 
@@ -680,7 +708,7 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
       await save();
       res.json({ ok: true, version: room.version, bytes: req.body.length });
     } catch (error) {
-      res.status(400).json({ error: error.message });
+      failWith(res, error, 400);
     }
   });
 
@@ -695,7 +723,7 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
       });
       res.json({ ok: true, ...result });
     } catch (error) {
-      res.status(400).json({ error: error.message });
+      failWith(res, error, 400);
     }
   });
 
@@ -840,7 +868,17 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
   router.get("/rooms", async (req, res) => {
     try {
       const store = await load();
-      res.json({ ok: true, rooms: store.rooms.map(publicRoom), port: COLLAB_PORT, addresses: localAddresses() });
+      // The public shape hides the credential of a locked room, which is right
+      // for anything another member can read. This route is the host's own
+      // loopback API (the LAN listener exposes only remoteRouter), and the host
+      // legitimately needs its own token to copy an invite or to hand the
+      // password to an approved member over chat. Without it, "accept the join
+      // request" delivered an empty password and the join was refused.
+      const rooms = store.rooms.map((room) => {
+        const open = publicRoom(room);
+        return room.locked ? { ...open, token: room.token } : open;
+      });
+      res.json({ ok: true, rooms, port: COLLAB_PORT, addresses: localAddresses() });
     } catch (error) {
       res.status(500).json({ error: error.message });
     }
@@ -855,8 +893,19 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
         host: body.host,
         hostUrl: body.hostUrl,
         openHouse: body.openHouse,
+        password: body.password,
       });
-      res.json({ ok: true, room: publicRoom(room), port: COLLAB_PORT });
+      // The creator must receive the credential it just set (or was given): a
+      // locked room's public shape hides the token, and without it the host
+      // could not copy an invite, publish the session, or approve a member
+      // without keeping the password in some other place. This route is the
+      // host's own loopback API; the LAN listener never exposes it.
+      const created = publicRoom(room);
+      res.json({
+        ok: true,
+        room: room.locked ? { ...created, token: room.token } : created,
+        port: COLLAB_PORT,
+      });
     } catch (error) {
       res.status(400).json({ error: error.message });
     }
@@ -879,6 +928,91 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
       res.json({ ok: true, ...result });
     } catch (error) {
       res.status(400).json({ error: error.message });
+    }
+  });
+
+  /*
+   * Put the collaboration bridge into a project that was just downloaded.
+   *
+   * A member who lands the host's files has the package on disk, but Unity
+   * only resolves a local package when Packages/manifest.json names it. Until
+   * this runs, the downloaded project cannot talk to the applet at all: no
+   * presence orbs, no console relay, no compile hand-off.
+   */
+  router.post("/install-package", async (req, res) => {
+    try {
+      const rootValue = String(req.body?.root || "").trim();
+      if (!rootValue) throw new Error("A local project folder is required.");
+      const root = path.resolve(rootValue);
+      if (!fssync.existsSync(root)) throw new Error("That project folder does not exist yet.");
+      await ensureBridgePackage(root);
+      const target = path.join(root, "Packages", "com.twilightstudio.creatorstudio");
+      const installed = fssync.existsSync(target);
+      let version = "";
+      try {
+        version = String(
+          JSON.parse(await fs.readFile(path.join(target, "package.json"), "utf8")).version || "",
+        );
+      } catch {
+        version = "";
+      }
+      res.json({ ok: installed, installed, version });
+    } catch (error) {
+      failWith(res, error, 400);
+    }
+  });
+
+  /*
+   * Removing a file the host no longer has.
+   *
+   * A member who pulls the project must not keep a script the host deleted,
+   * or their build drifts. Local-only, clamped inside the chosen folder, and
+   * it refuses to touch anything outside it.
+   */
+  router.post("/delete-file", async (req, res) => {
+    try {
+      const rootValue = String(req.body?.root || req.query.root || "").trim();
+      if (!rootValue) throw new Error("A local project folder is required.");
+      const root = path.resolve(rootValue);
+      const relative = safeRelative(String(req.body?.path || req.query.path || ""));
+      if (!relative) throw new Error("A project-relative path is required.");
+      const target = path.resolve(root, relative.split("/").join(path.sep));
+      if (!target.startsWith(root + path.sep)) throw new Error("Refusing to delete outside the project folder.");
+      if (!fssync.existsSync(target)) return res.json({ ok: true, path: relative, removed: false });
+      await fs.rm(target, { force: true });
+      res.json({ ok: true, path: relative, removed: true });
+    } catch (error) {
+      failWith(res, error, 400);
+    }
+  });
+
+  /*
+   * Landing a file that arrived over the peer link.
+   *
+   * This is deliberately a local-only route: the bytes are already on this
+   * machine because the browser received them, and they belong in a folder
+   * this user picked. The path is clamped inside that folder, and the write
+   * goes through a temp file so a dropped transfer can never leave a
+   * half-written .cs or .unity file that Unity would fail to compile.
+   */
+  router.post("/write-file", express.raw({ type: "*/*", limit: "900mb" }), async (req, res) => {
+    try {
+      const rootValue = String(req.query.root || "").trim();
+      if (!rootValue) throw new Error("A local project folder is required.");
+      const root = path.resolve(rootValue);
+      const relative = safeRelative(decodeURIComponent(String(req.query.path || "")));
+      const target = path.resolve(root, relative.split("/").join(path.sep));
+      if (target !== root && !target.startsWith(root + path.sep)) {
+        throw new Error("Refusing to write outside the project folder.");
+      }
+      if (!Buffer.isBuffer(req.body)) throw new Error("The upload body must be raw bytes.");
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      const temp = target + ".twix-incoming";
+      await fs.writeFile(temp, req.body);
+      await fs.rename(temp, target);
+      res.json({ ok: true, path: relative, bytes: req.body.length });
+    } catch (error) {
+      failWith(res, error, 400);
     }
   });
 
@@ -930,18 +1064,59 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
     }
   });
 
+  /*
+   * Live transfer progress for the LAN path.
+   *
+   * The peer-link download reports real byte progress, but a member pulling
+   * over HTTP only ever saw the renderer's fake timer. The pull already knows
+   * how many files it has done, so that number is published here for the
+   * applet to poll while the request is in flight.
+   */
+  const transferProgress = new Map();
+
+  function reportTransfer(roomId, patch) {
+    const key = String(roomId || "");
+    if (!key) return;
+    const previous = transferProgress.get(key) || { percent: 0, done: 0, total: 0 };
+    transferProgress.set(key, {
+      ...previous,
+      ...patch,
+      at: Date.now(),
+      running: patch.running !== undefined ? patch.running : true,
+    });
+  }
+
+  router.get("/transfer", (req, res) => {
+    const key = String(req.query.roomId || "");
+    const entry = transferProgress.get(key) || null;
+    // An abandoned transfer must not look live forever.
+    if (entry && Date.now() - entry.at > 60000) entry.running = false;
+    res.json({ ok: true, transfer: entry });
+  });
+
   router.post("/pull", async (req, res) => {
     try {
       const body = req.body || {};
+      const roomId = String(body.roomId || "");
+      reportTransfer(roomId, { direction: "pull", percent: 0, done: 0, total: 0, running: true });
       const result = await pullFromRemote({
         remoteUrl: body.remoteUrl,
-        roomId: String(body.roomId || ""),
+        roomId,
         token: String(body.token || ""),
         root: String(body.root || ""),
-        onProgress: () => null,
+        onProgress: (percent, done, total) =>
+          reportTransfer(roomId, { direction: "pull", percent, done, total, running: true }),
+      });
+      reportTransfer(roomId, {
+        direction: "pull",
+        percent: 100,
+        done: result.downloaded || 0,
+        total: result.total || 0,
+        running: false,
       });
       res.json({ ok: true, ...result });
     } catch (error) {
+      reportTransfer(String(req.body?.roomId || ""), { running: false, error: error.message });
       res.status(400).json({ error: error.message });
     }
   });
@@ -949,14 +1124,26 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
   router.post("/push", async (req, res) => {
     try {
       const body = req.body || {};
+      const roomId = String(body.roomId || "");
+      reportTransfer(roomId, { direction: "push", percent: 0, done: 0, total: 0, running: true });
       const result = await pushToRemote({
         remoteUrl: body.remoteUrl,
-        roomId: String(body.roomId || ""),
+        roomId,
         token: String(body.token || ""),
         root: String(body.root || ""),
+        onProgress: (percent, done, total) =>
+          reportTransfer(roomId, { direction: "push", percent, done, total, running: true }),
+      });
+      reportTransfer(roomId, {
+        direction: "push",
+        percent: 100,
+        done: result.uploaded || 0,
+        total: result.total || 0,
+        running: false,
       });
       res.json({ ok: true, ...result });
     } catch (error) {
+      reportTransfer(String(req.body?.roomId || ""), { running: false, error: error.message });
       res.status(400).json({ error: error.message });
     }
   });

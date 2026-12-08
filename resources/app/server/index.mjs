@@ -5,6 +5,7 @@ import pty from "@homebridge/node-pty-prebuilt-multiarch";
 import { spawn, exec as execCommand, execFile } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
+import { guildPasswordHash, guildPasswordMatches, guildIsLocked } from "./guild-password.mjs";
 import fs from "node:fs/promises";
 import fssync from "node:fs";
 import os from "node:os";
@@ -204,16 +205,38 @@ const LEGACY_DATA_DIRS = [
 ].filter(Boolean);
 const PORT = Number(process.env.PORT || 4317);
 
-// Developer chat and profile cloud. The same ngrok server that hosts the
-// license database also hosts the BitBoy-compatible chat tables. Keeping the
+// Developer chat and profile cloud. The same server that hosts the license
+// database also hosts the BitBoy-compatible chat tables. Keeping the
 // credentials on the local server means the renderer never handles them.
-const CHAT_SERVER_URL = (
-  process.env.TWIX_CHAT_SERVER ||
-  process.env.TWIX_LICENSE_SERVER ||
-  "https://spearhead-versus-stimulant.ngrok-free.dev"
-).replace(/\/+$/, "");
-const CHAT_WS_URL =
-  process.env.TWIX_CHAT_WS || CHAT_SERVER_URL.replace(/^http/, "ws") + "/ws";
+//
+// This used to be one hard-coded ngrok host. A free ngrok account allows
+// 20,000 requests a month and ordinary applet polling burned through it, so
+// every request came back 403 ERR_NGROK_727 and Chat, Hub and the Unity
+// roster silently emptied. The endpoint is now resolved at runtime from an
+// ordered candidate list and the first host that answers /api/health wins:
+//   1. TWIX_CHAT_SERVER / TWIX_LICENSE_SERVER (explicit override)
+//   2. Settings override (chat.serverUrl)
+//   3. Extra candidates from settings (chat.extraEndpoints)
+//   4. LAN hosts (settings.chat.lanEndpoints) - no tunnel, no quota
+//   5. Discovery manifest (settings.chat.discoveryUrl) - a tiny JSON file that
+//      publishes the tunnel URL when it rotates
+//   6. Last known good host, cached in DATA_DIR/chat-endpoint.json
+//   7. The legacy ngrok host, as a final fallback
+const CHAT_LEGACY_SERVER_URL = "https://spearhead-versus-stimulant.ngrok-free.dev";
+const CHAT_ENDPOINT_FILE = path.join(DATA_DIR, "chat-endpoint.json");
+const CHAT_ENDPOINT_TTL_MS = 60 * 1000;
+const CHAT_ENDPOINT_STALE_MS = 5 * 60 * 1000;
+const CHAT_ENDPOINT_PROBE_MS = 4500;
+let chatEndpointState = {
+  base: "",
+  ws: "",
+  source: "",
+  at: 0,
+  healthy: false,
+  error: "",
+  candidates: [],
+};
+let chatEndpointProbe = null;
 const CHAT_SERVER_USER = process.env.TWIX_LICENSE_USER || "admin";
 const CHAT_SERVER_PASS = process.env.TWIX_LICENSE_PASS || "380112";
 const CHAT_TOKEN_TTL = 10 * 60 * 1000;
@@ -226,7 +249,7 @@ const CHAT_CHANNEL_NAME = "TwilightStudio.Main";
 const CHAT_CHANNEL_ID = "global:CreatorStudio:CreatorStudio.Main";
 const CHAT_MAX_FILE_BYTES = 5 * 1024 * 1024 * 1024;
 const CHAT_FILE_TTL_MS = 10 * 60 * 1000;
-let chatTokenCache = { token: "", at: 0 };
+let chatTokenCache = { token: "", at: 0, base: "" };
 const SERVE_DIST = process.argv.includes("--serve-dist");
 const BRIDGE_TOKEN = randomBytes(24).toString("hex");
 // External MCP clients (Claude Desktop/Code, Hermes) read the live bridge token
@@ -379,6 +402,498 @@ app.use((req, res, next) => {
 
 app.use("/api/collab", collabService.router);
 app.use("/api/server", serverControl.router);
+
+/* ------------------------------------------------------------------ */
+/* Collab session directory - who is hosting, in which project         */
+/* ------------------------------------------------------------------ */
+// A Unity room lives on the host's own machine, so the rest of the guild
+// cannot see it. Every hosting member mirrors a tiny record into the chat
+// cloud (the app_data table) and the member roster reads it back, which is
+// what makes "X is hosting ProjectName" appear in Chat, Hub and Unity.
+//
+// The room token is never published. A locked room is joined by typing its
+// password and the host's own collab server verifies it, so the directory
+// leaks nothing an attacker could use to reach the project files.
+const COLLAB_SESSION_PREFIX = "collab-session:";
+const COLLAB_SESSION_TTL_MS = 2 * 60 * 1000;
+const COLLAB_DIRECTORY_CACHE_MS = 5000;
+let collabDirectoryCache = { at: 0, sessions: [] };
+let collabDirectoryInflight = null;
+
+function normalizeCollabBase(value) {
+  const base = String(value || "").trim().replace(/\/+$/, "");
+  return /^https?:\/\//i.test(base) ? base : "";
+}
+
+function collabSessionToRecord(body) {
+  return {
+    u: String(body.username || "").trim(),
+    n: String(body.name || body.username || "").trim(),
+    rid: String(body.roomId || "").trim(),
+    pn: String(body.projectName || "").trim().slice(0, 120),
+    base: normalizeCollabBase(body.hostBase),
+    lock: body.locked ? 1 : 0,
+    open: body.openHouse ? 1 : 0,
+    g: String(body.guild || "").trim(),
+    port: Number(body.unityPort || 0) || undefined,
+    // The host's room version. Joiners compare it to decide when to pull the
+    // files that changed, which is how "sync after an edit" works without a
+    // second channel.
+    v: Number(body.version || 0) || undefined,
+    at: Date.now(),
+  };
+}
+
+function collabRecordToSession(id, record) {
+  const at = Number(record?.at || 0);
+  return {
+    username: String(record?.u || String(id || "").slice(COLLAB_SESSION_PREFIX.length)),
+    name: String(record?.n || record?.u || ""),
+    roomId: String(record?.rid || ""),
+    projectName: String(record?.pn || ""),
+    hostBase: normalizeCollabBase(record?.base),
+    locked: Boolean(record?.lock),
+    openHouse: Boolean(record?.open),
+    guild: String(record?.g || ""),
+    unityPort: Number(record?.port || 0) || 0,
+    version: Number(record?.v || 0) || 0,
+    at,
+    ageMs: at ? Date.now() - at : 0,
+    stale: !at || Date.now() - at > COLLAB_SESSION_TTL_MS,
+  };
+}
+
+async function readCollabDirectory(force = false) {
+  const fresh = Date.now() - collabDirectoryCache.at < COLLAB_DIRECTORY_CACHE_MS;
+  if (!force && fresh) return collabDirectoryCache.sessions;
+  if (collabDirectoryInflight) return collabDirectoryInflight;
+  collabDirectoryInflight = (async () => {
+    const data = await chatServerFetch("/api/app_data", { timeoutMs: 15000 });
+    const sessions = chatRecordEntries(data)
+      .filter((row) => String(row.id || "").startsWith(COLLAB_SESSION_PREFIX))
+      .map((row) => collabRecordToSession(String(row.id || ""), row))
+      .filter((session) => session.roomId && !session.stale);
+    collabDirectoryCache = { at: Date.now(), sessions };
+    return sessions;
+  })()
+    .catch((error) => {
+      log("warning", "collab", "session directory read failed", { message: error?.message || String(error) });
+      // A stale directory beats an empty roster while the cloud hiccups.
+      return collabDirectoryCache.sessions;
+    })
+    .finally(() => {
+      collabDirectoryInflight = null;
+    });
+  return collabDirectoryInflight;
+}
+
+app.get("/api/collab/directory", async (req, res) => {
+  try {
+    const guild = String(req.query.guild || "").trim().toLowerCase();
+    const sessions = await readCollabDirectory(String(req.query.fresh || "") === "1");
+    const filtered = guild
+      ? sessions.filter((session) => String(session.guild || "").toLowerCase() === guild)
+      : sessions;
+    res.json({ ok: true, at: new Date().toISOString(), sessions: filtered });
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+
+app.post("/api/collab/publish", async (req, res) => {
+  try {
+    const record = collabSessionToRecord(req.body || {});
+    if (!record.u || !record.rid) {
+      return res.status(400).json({ error: "username and roomId are required" });
+    }
+    await chatServerFetch("/api/app_data", {
+      method: "POST",
+      body: { id: COLLAB_SESSION_PREFIX + record.u.toLowerCase(), ...record },
+      timeoutMs: 15000,
+    });
+    collabDirectoryCache.at = 0;
+    res.json({ ok: true, published: record.rid, at: new Date(record.at).toISOString() });
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+
+app.post("/api/collab/unpublish", async (req, res) => {
+  try {
+    const username = String(req.body?.username || "").trim().toLowerCase();
+    if (!username) return res.status(400).json({ error: "username is required" });
+    const id = COLLAB_SESSION_PREFIX + username;
+    // The cloud delete is best effort: an already-absent record is the goal.
+    await chatServerFetch("/api/app_data/" + encodeURIComponent(id), {
+      method: "DELETE",
+      timeoutMs: 15000,
+    }).catch(() => null);
+    collabDirectoryCache.at = 0;
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Collab ICE configuration                                            */
+/* ------------------------------------------------------------------ */
+// ICE servers for the peer link. STUN lets two cone NATs find each other; a
+// member behind a symmetric NAT needs a TURN relay or nothing connects. The
+// list is settings-driven so a TURN can be added without a new build, and the
+// applet asks for it before every transfer.
+app.get("/api/collab/ice", async (req, res) => {
+  try {
+    const settings = await getSettings();
+    const configured = Array.isArray(settings.collab?.iceServers) ? settings.collab.iceServers : [];
+    const stun = Array.isArray(settings.collab?.stun) ? settings.collab.stun : [];
+    const iceServers = [];
+    for (const entry of configured) {
+      const urls = Array.isArray(entry?.urls) ? entry.urls : [entry?.urls];
+      const clean = urls.map((url) => String(url || "").trim()).filter(Boolean);
+      if (!clean.length) continue;
+      const server = { urls: clean.length === 1 ? clean[0] : clean };
+      if (entry?.username) server.username = String(entry.username);
+      if (entry?.credential) server.credential = String(entry.credential);
+      iceServers.push(server);
+    }
+    if (stun.length) {
+      const urls = stun.map((url) => String(url || "").trim()).filter(Boolean);
+      if (urls.length) iceServers.unshift({ urls: urls.length === 1 ? urls[0] : urls });
+    }
+    res.json({
+      ok: true,
+      iceServers,
+      hasTurn: iceServers.some((server) =>
+        (Array.isArray(server.urls) ? server.urls : [server.urls]).some((url) => String(url).startsWith("turn")),
+      ),
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Collab peer signalling (WebRTC offer / answer / ICE relay)          */
+/* ------------------------------------------------------------------ */
+// Unity project files must not travel through the tunnel, so two members
+// connect directly over a WebRTC data channel. Only the small SDP and ICE
+// packets need a rendezvous, and they go through a short-lived cloud channel
+// per room. Nothing here carries project data.
+const COLLAB_SIGNAL_KIND = "collab-signal";
+const collabSignalChannels = new Set();
+
+function collabSignalChannel(roomId) {
+  return "collab-signal:" + String(roomId || "").trim();
+}
+
+async function ensureCollabSignalChannel(channel) {
+  if (collabSignalChannels.has(channel)) return;
+  collabSignalChannels.add(channel);
+  try {
+    await chatServerFetch("/api/bitboy_chat_channels", {
+      method: "POST",
+      timeoutMs: 12000,
+      body: {
+        id: channel,
+        n: "Realtime sync signalling",
+        t: "private",
+        sv: "CreatorStudio",
+        d: "WebRTC offer, answer and ICE packets for one Unity session. No project data.",
+        lastAt: Date.now(),
+      },
+    });
+  } catch {
+    collabSignalChannels.delete(channel);
+  }
+}
+
+app.post("/api/collab/signal", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const roomId = String(body.roomId || "").trim();
+    const from = String(body.from || "").trim();
+    const to = String(body.to || "").trim();
+    if (!roomId || !from || !to || !body.packet) {
+      return res.status(400).json({ error: "roomId, from, to and packet are required" });
+    }
+    const channel = collabSignalChannel(roomId);
+    await ensureCollabSignalChannel(channel);
+    await chatServerFetch("/api/bitboy_chat_messages", {
+      method: "POST",
+      timeoutMs: 12000,
+      body: {
+        ch: channel,
+        i: Date.now(),
+        u: from,
+        t: COLLAB_SIGNAL_KIND,
+        kind: COLLAB_SIGNAL_KIND,
+        m: JSON.stringify(body.packet),
+        to,
+      },
+    });
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+
+app.get("/api/collab/signal", async (req, res) => {
+  try {
+    const roomId = String(req.query.roomId || "").trim();
+    const to = String(req.query.to || "").trim().toLowerCase();
+    const since = Number(req.query.since || 0) || 0;
+    if (!roomId || !to) return res.status(400).json({ error: "roomId and to are required" });
+    const channel = collabSignalChannel(roomId);
+    const data = await chatServerFetch(
+      "/api/channels/" + encodeURIComponent(channel) + "/messages?newest=1&limit=60",
+      { timeoutMs: 12000 },
+    );
+    const rows = Array.isArray(data?.messages) ? data.messages : [];
+    const signals = [];
+    for (const row of rows) {
+      const kind = String(row.kind || row.t || "");
+      if (kind !== COLLAB_SIGNAL_KIND) continue;
+      const recipient = String(row.to || "").toLowerCase();
+      if (recipient !== to && recipient !== "*") continue;
+      const idx = Number(row.idx || row.i || row.ts || 0);
+      if (idx <= since) continue;
+      let packet = null;
+      try {
+        packet = JSON.parse(String(row.m || row.msg || ""));
+      } catch {
+        continue;
+      }
+      if (!packet) continue;
+      signals.push({ idx, from: String(row.u || ""), to: String(row.to || ""), packet });
+    }
+    res.json({ ok: true, signals });
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Collab member presence (for members who never reach the host port)  */
+/* ------------------------------------------------------------------ */
+// The halo orbs and the "who is in this session" list used to depend on a
+// member being able to POST to the host's LAN collaboration port. A member who
+// joined over the peer link cannot, so their head position is published to the
+// cloud and the host reads it back. A few hundred bytes every few seconds.
+const COLLAB_MEMBER_PREFIX = "collab-member:";
+const COLLAB_MEMBER_TTL_MS = 25 * 1000;
+const COLLAB_MEMBER_CACHE_MS = 3000;
+const collabMembersCache = new Map();
+
+function collabMemberId(roomId, username) {
+  return (
+    COLLAB_MEMBER_PREFIX +
+    String(roomId || "").trim() +
+    ":" +
+    String(username || "").trim().toLowerCase()
+  );
+}
+
+function collabMemberFromRecord(record) {
+  const at = Number(record?.at || 0);
+  const camera = record?.cam || null;
+  return {
+    username: String(record?.u || ""),
+    name: String(record?.n || record?.u || ""),
+    projectName: String(record?.pn || ""),
+    status: String(record?.st || ""),
+    camera:
+      camera && Number.isFinite(Number(camera.x)) && Number.isFinite(Number(camera.z))
+        ? { x: Number(camera.x), y: Number(camera.y || 0), z: Number(camera.z) }
+        : null,
+    at,
+    stale: !at || Date.now() - at > COLLAB_MEMBER_TTL_MS,
+  };
+}
+
+async function readCollabMembers(roomId, force = false) {
+  const key = String(roomId || "");
+  const cached = collabMembersCache.get(key);
+  if (!force && cached && Date.now() - cached.at < COLLAB_MEMBER_CACHE_MS) return cached.members;
+  const data = await chatServerFetch("/api/app_data", { timeoutMs: 15000 });
+  const prefix = COLLAB_MEMBER_PREFIX + key + ":";
+  const members = chatRecordEntries(data)
+    .filter((row) => String(row.id || "").startsWith(prefix))
+    .map((row) => collabMemberFromRecord(row))
+    .filter((member) => member.username && !member.stale);
+  collabMembersCache.set(key, { at: Date.now(), members });
+  return members;
+}
+
+app.get("/api/collab/members", async (req, res) => {
+  try {
+    const roomId = String(req.query.roomId || "").trim();
+    if (!roomId) return res.status(400).json({ error: "roomId is required" });
+    const members = await readCollabMembers(roomId, String(req.query.fresh || "") === "1");
+    res.json({ ok: true, members, at: new Date().toISOString() });
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+
+app.post("/api/collab/members", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const roomId = String(body.roomId || "").trim();
+    const username = String(body.username || "").trim();
+    if (!roomId || !username) {
+      return res.status(400).json({ error: "roomId and username are required" });
+    }
+    const record = {
+      id: collabMemberId(roomId, username),
+      rid: roomId,
+      u: username,
+      n: String(body.name || username),
+      pn: String(body.projectName || "").slice(0, 120),
+      st: String(body.status || ""),
+      cam: body.camera || undefined,
+      at: Date.now(),
+    };
+    await chatServerFetch("/api/app_data", { method: "POST", body: record, timeoutMs: 12000 });
+    collabMembersCache.delete(roomId);
+    res.json({ ok: true, at: new Date(record.at).toISOString() });
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+
+app.post("/api/collab/members/leave", async (req, res) => {
+  try {
+    const roomId = String(req.body?.roomId || "").trim();
+    const username = String(req.body?.username || "").trim();
+    if (!roomId || !username) {
+      return res.status(400).json({ error: "roomId and username are required" });
+    }
+    await chatServerFetch("/api/app_data/" + encodeURIComponent(collabMemberId(roomId, username)), {
+      method: "DELETE",
+      timeoutMs: 12000,
+    }).catch(() => null);
+    collabMembersCache.delete(roomId);
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Collab console + compile state                                      */
+/* ------------------------------------------------------------------ */
+// A member on the peer link cannot reach the host's console relay, so the
+// compile result and error lines are published to the cloud per user. Each
+// user owns one record, which keeps the write path free of cross-user races.
+const COLLAB_CONSOLE_PREFIX = "collab-console:";
+const COLLAB_CONSOLE_MAX_ENTRIES = 80;
+const COLLAB_CONSOLE_TTL_MS = 10 * 60 * 1000;
+
+function collabConsoleId(roomId, username) {
+  return (
+    COLLAB_CONSOLE_PREFIX +
+    String(roomId || "").trim() +
+    ":" +
+    String(username || "").trim().toLowerCase()
+  );
+}
+
+app.get("/api/collab/console-share", async (req, res) => {
+  try {
+    const roomId = String(req.query.roomId || "").trim();
+    const since = Number(req.query.since || 0) || 0;
+    if (!roomId) return res.status(400).json({ error: "roomId is required" });
+    const data = await chatServerFetch("/api/app_data", { timeoutMs: 15000 });
+    const prefix = COLLAB_CONSOLE_PREFIX + roomId + ":";
+    const entries = [];
+    const compile = [];
+    for (const row of chatRecordEntries(data)) {
+      if (!String(row.id || "").startsWith(prefix)) continue;
+      const at = Number(row.at || 0);
+      if (!at || Date.now() - at > COLLAB_CONSOLE_TTL_MS) continue;
+      const author = String(row.u || "");
+      for (const entry of Array.isArray(row.entries) ? row.entries : []) {
+        const entryAt = Number(entry?.at || 0);
+        if (!entryAt || entryAt <= since) continue;
+        entries.push({
+          at: entryAt,
+          level: String(entry?.level || "info"),
+          message: String(entry?.message || ""),
+          author,
+        });
+      }
+      if (row.compile && typeof row.compile === "object") {
+        compile.push({
+          username: author,
+          state: String(row.compile.state || ""),
+          errors: Number(row.compile.errors || 0),
+          warnings: Number(row.compile.warnings || 0),
+          messages: Array.isArray(row.compile.messages) ? row.compile.messages.slice(-20) : [],
+          at: Number(row.compile.at || at),
+        });
+      }
+    }
+    entries.sort((a, b) => a.at - b.at);
+    res.json({ ok: true, entries: entries.slice(-200), compile });
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+
+app.post("/api/collab/console-share", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const roomId = String(body.roomId || "").trim();
+    const username = String(body.username || "").trim();
+    if (!roomId || !username) {
+      return res.status(400).json({ error: "roomId and username are required" });
+    }
+    const id = collabConsoleId(roomId, username);
+    const incoming = Array.isArray(body.entries) ? body.entries : [];
+    // Merge into this user's own record only, so two members publishing at the
+    // same moment cannot overwrite each other's lines. The record is always
+    // read first: a compile-only beat must not wipe the console history, and a
+    // console-only beat must not wipe the compile state.
+    let previous = { entries: [] };
+    const existing = await chatServerFetch("/api/app_data/" + encodeURIComponent(id), {
+      timeoutMs: 10000,
+    }).catch(() => null);
+    if (existing && typeof existing === "object") previous = existing;
+    const merged = [...(Array.isArray(previous.entries) ? previous.entries : [])];
+    for (const entry of incoming) {
+      const message = String(entry?.message || "").trim();
+      if (!message) continue;
+      const level = String(entry?.level || "info");
+      if (merged.some((row) => row.level === level && row.message === message)) continue;
+      merged.push({ level, message, at: Number(entry?.at || Date.now()) });
+    }
+    const trimmed = merged.slice(-COLLAB_CONSOLE_MAX_ENTRIES);
+    const record = {
+      id,
+      rid: roomId,
+      u: username,
+      n: String(body.name || previous.n || username),
+      entries: trimmed,
+      at: Date.now(),
+    };
+    if (body.compile && typeof body.compile === "object") {
+      record.compile = {
+        state: String(body.compile.state || ""),
+        errors: Number(body.compile.errors || 0),
+        warnings: Number(body.compile.warnings || 0),
+        messages: Array.isArray(body.compile.messages) ? body.compile.messages.slice(-20) : [],
+        at: Date.now(),
+      };
+    } else if (previous.compile && typeof previous.compile === "object") {
+      record.compile = previous.compile;
+    }
+    await chatServerFetch("/api/app_data", { method: "POST", body: record, timeoutMs: 12000 });
+    res.json({ ok: true, entries: trimmed.length, at: new Date(record.at).toISOString() });
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
 
 const server = createHttpServer(app);
 // A single HTTP server serves both the AI bridge and the local coding shell.
@@ -1019,6 +1534,25 @@ const defaultSettings = () => ({
   units: "m",
   studio3d: { folder: "" },
   hub: { ownerUsername: "TwilightStudio.Dev", ownerAccountId: "" },
+  // Chat/Hub/Unity cloud reachability. LAN hosts are tried before any tunnel
+  // so the studio host and anyone on the same network never spends a request
+  // on a metered tunnel; extraEndpoints and discoveryUrl cover everyone else.
+  chat: {
+    serverUrl: "",
+    lanEndpoints: ["http://192.168.2.120:5800"],
+    extraEndpoints: [],
+    // Public manifest the host machine updates whenever the tunnel URL
+    // rotates, so a member's app finds the cloud without a new build.
+    discoveryUrl:
+      "https://raw.githubusercontent.com/Error404-RedRose/CreatorStudio_LinuxOS/main/chat-endpoint.json",
+  },
+  // Peer-to-peer transfers for Unity projects. STUN is enough for cone NATs;
+  // a member behind a symmetric NAT needs a TURN relay to fall back on, so this
+  // is where one is configured. Empty means "STUN only".
+  collab: {
+    iceServers: [],
+    stun: ["stun:stun.l.google.com:19302"],
+  },
   defaultProjectDir: PROJECTS_ROOT,
   autosaveSeconds: 8,
   checkpoints: 40,
@@ -1204,6 +1738,8 @@ async function getSettings() {
     references: { ...defaultSettings().references, ...(stored.references || {}) },
     studio3d: { ...defaultSettings().studio3d, ...(stored.studio3d || {}) },
     hub: { ...defaultSettings().hub, ...(stored.hub || {}) },
+    chat: { ...defaultSettings().chat, ...(stored.chat || {}) },
+    collab: { ...defaultSettings().collab, ...(stored.collab || {}) },
     github: { ...defaultSettings().github, ...(stored.github || {}) },
     keybindings: (() => {
       const storedBindings = { ...(stored.keybindings || {}) };
@@ -6546,11 +7082,184 @@ app.put("/api/art/session", async (req, res) => {
 });
 
 /* ------------------------------------------------------------------ */
+/* Chat cloud endpoint resolution                                      */
+/* ------------------------------------------------------------------ */
+
+function normalizeChatBase(value) {
+  const base = String(value || "").trim().replace(/\/+$/, "");
+  return /^https?:\/\//i.test(base) ? base : "";
+}
+
+function chatWsUrlFor(base) {
+  return String(base || "").replace(/^http/, "ws") + "/ws";
+}
+
+async function chatEndpointSettings() {
+  const settings = await getSettings().catch(() => ({}));
+  return settings.chat || {};
+}
+
+async function readChatEndpointCache() {
+  const cached = await readJson(CHAT_ENDPOINT_FILE, {}).catch(() => ({}));
+  return normalizeChatBase(cached?.base || "");
+}
+
+async function writeChatEndpointCache(base) {
+  if (!base) return;
+  await writeJsonAtomic(CHAT_ENDPOINT_FILE, { base, at: new Date().toISOString() }).catch(() => {});
+}
+
+/** A manifest is a tiny JSON file the studio publishes when a tunnel URL rotates. */
+async function discoveryChatBases(url) {
+  const target = String(url || "").trim();
+  if (!/^https?:\/\//i.test(target)) return [];
+  try {
+    const response = await fetch(target, {
+      headers: { "cache-control": "no-store", "ngrok-skip-browser-warning": "true" },
+      signal: AbortSignal.timeout(CHAT_ENDPOINT_PROBE_MS),
+    });
+    if (!response.ok) return [];
+    const data = await response.json().catch(() => null);
+    if (!data) return [];
+    const list = [
+      data.url,
+      data.chatServer,
+      data.serverUrl,
+      ...(Array.isArray(data.endpoints) ? data.endpoints : []),
+    ];
+    return list.map(normalizeChatBase).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+async function chatEndpointCandidates() {
+  const explicit = normalizeChatBase(
+    process.env.TWIX_CHAT_SERVER || process.env.TWIX_LICENSE_SERVER || "",
+  );
+  const config = await chatEndpointSettings();
+  const settingsOverride = normalizeChatBase(config.serverUrl || "");
+  const extras = (Array.isArray(config.extraEndpoints) ? config.extraEndpoints : [])
+    .map(normalizeChatBase)
+    .filter(Boolean);
+  const lan = (Array.isArray(config.lanEndpoints) ? config.lanEndpoints : [])
+    .map(normalizeChatBase)
+    .filter(Boolean);
+  const discovered = await discoveryChatBases(config.discoveryUrl);
+  const cached = await readChatEndpointCache();
+  const list = [];
+  const push = (base, source) => {
+    if (!base || list.some((entry) => entry.base === base)) return;
+    list.push({ base, source });
+  };
+  push(explicit, "environment");
+  push(settingsOverride, "settings");
+  for (const base of extras) push(base, "settings");
+  for (const base of lan) push(base, "lan");
+  for (const base of discovered) push(base, "discovery");
+  push(cached, "cache");
+  push(CHAT_LEGACY_SERVER_URL, "legacy");
+  return list;
+}
+
+async function probeChatBase(base) {
+  try {
+    const response = await fetch(base + "/api/health", {
+      headers: { "ngrok-skip-browser-warning": "true", "cache-control": "no-store" },
+      signal: AbortSignal.timeout(CHAT_ENDPOINT_PROBE_MS),
+    });
+    if (!response.ok) return { ok: false, detail: "HTTP " + response.status };
+    const data = await response.json().catch(() => ({}));
+    const ready = data?.status === "ok" || Boolean(data?.service);
+    return { ok: ready, detail: ready ? "" : "unexpected health payload" };
+  } catch (error) {
+    return { ok: false, detail: String(error?.message || error) };
+  }
+}
+
+/**
+ * Pick the chat cloud host that actually answers. Steady state costs one
+ * health request a minute; a host that stopped answering costs one full
+ * candidate sweep, which is what happens when a free tunnel hits its quota.
+ */
+async function resolveChatBase(force = false) {
+  const now = Date.now();
+  if (!force && chatEndpointState.base && now - chatEndpointState.at < CHAT_ENDPOINT_TTL_MS) {
+    return chatEndpointState.base;
+  }
+  if (chatEndpointProbe) return chatEndpointProbe;
+  chatEndpointProbe = (async () => {
+    if (chatEndpointState.base && !force) {
+      const alive = await probeChatBase(chatEndpointState.base);
+      if (alive.ok) {
+        chatEndpointState.at = Date.now();
+        chatEndpointState.healthy = true;
+        return chatEndpointState.base;
+      }
+      log("warning", "chat", "chat cloud endpoint went away, rescanning", {
+        base: chatEndpointState.base,
+        detail: alive.detail,
+      });
+    }
+    const candidates = await chatEndpointCandidates();
+    const probes = await Promise.all(
+      candidates.map(async (entry) => ({ ...entry, result: await probeChatBase(entry.base) })),
+    );
+    const winner = probes.find((entry) => entry.result.ok);
+    if (winner) {
+      if (chatEndpointState.base !== winner.base) {
+        log("info", "chat", "chat cloud endpoint resolved", {
+          base: winner.base,
+          source: winner.source,
+        });
+      }
+      chatEndpointState = {
+        base: winner.base,
+        ws: chatWsUrlFor(winner.base),
+        source: winner.source,
+        at: Date.now(),
+        healthy: true,
+        error: "",
+        candidates: candidates.map((entry) => ({ base: entry.base, source: entry.source })),
+      };
+      void writeChatEndpointCache(winner.base);
+      return winner.base;
+    }
+    const failure = probes.map((entry) => entry.base + " (" + entry.result.detail + ")").join(", ");
+    chatEndpointState = {
+      base: "",
+      ws: "",
+      source: "",
+      at: Date.now(),
+      healthy: false,
+      error: "No chat cloud endpoint answered: " + (failure || "no candidates"),
+      candidates: candidates.map((entry) => ({ base: entry.base, source: entry.source })),
+    };
+    log("warning", "chat", "no chat cloud endpoint answered", { candidates: failure });
+    return "";
+  })().finally(() => {
+    chatEndpointProbe = null;
+  });
+  return chatEndpointProbe;
+}
+
+/* ------------------------------------------------------------------ */
 /* API: developer chat (BitBoy-compatible cloud tables)                */
 /* ------------------------------------------------------------------ */
 
 async function chatServerToken(force = false) {
-  if (!force && chatTokenCache.token && Date.now() - chatTokenCache.at < CHAT_TOKEN_TTL) {
+  const base = await resolveChatBase(force);
+  if (!base) {
+    throw new Error(
+      "The chat cloud is unreachable: " + (chatEndpointState.error || "no endpoint answered") + "."
+    );
+  }
+  if (
+    !force &&
+    chatTokenCache.token &&
+    chatTokenCache.base === base &&
+    Date.now() - chatTokenCache.at < CHAT_TOKEN_TTL
+  ) {
     return chatTokenCache.token;
   }
   const loginPaths = ["/api/login", "/login", "/api/auth/login"];
@@ -6558,7 +7267,7 @@ async function chatServerToken(force = false) {
   let lastError = "";
   for (const loginPath of loginPaths) {
     try {
-      const response = await fetch(CHAT_SERVER_URL + loginPath, {
+      const response = await fetch(base + loginPath, {
         method: "POST",
         headers: { "Content-Type": "application/json", "ngrok-skip-browser-warning": "true" },
         body: JSON.stringify({ username: CHAT_SERVER_USER, password: CHAT_SERVER_PASS }),
@@ -6566,7 +7275,7 @@ async function chatServerToken(force = false) {
       });
       const data = await response.json().catch(() => ({}));
       if (response.ok && data?.token) {
-        chatTokenCache = { token: String(data.token), at: Date.now() };
+        chatTokenCache = { token: String(data.token), at: Date.now(), base };
         return chatTokenCache.token;
       }
       lastStatus = response.status;
@@ -6578,15 +7287,21 @@ async function chatServerToken(force = false) {
     }
   }
   throw new Error(
-    "Chat server login failed (HTTP " + (lastStatus || "offline") + ") at " + CHAT_SERVER_URL + "." +
+    "Chat server login failed (HTTP " + (lastStatus || "offline") + ") at " + base + "." +
       (lastError ? " " + lastError : ""),
   );
 }
 
 async function chatServerFetch(pathname, options = {}) {
+  const base = await resolveChatBase();
+  if (!base) {
+    throw new Error(
+      "The chat cloud is unreachable: " + (chatEndpointState.error || "no endpoint answered") + ".",
+    );
+  }
   let token = await chatServerToken();
   const call = (bearer) =>
-    fetch(CHAT_SERVER_URL + pathname, {
+    fetch(base + pathname, {
       method: options.method || "GET",
       headers: {
         "Content-Type": "application/json",
@@ -6606,11 +7321,19 @@ async function chatServerFetch(pathname, options = {}) {
   return data;
 }
 
-app.get("/api/chat/config", (req, res) => {
+app.get("/api/chat/config", async (req, res) => {
+  const base = await resolveChatBase().catch(() => "");
   res.json({
     ok: true,
-    serverUrl: CHAT_SERVER_URL,
-    wsUrl: CHAT_WS_URL,
+    serverUrl: base,
+    wsUrl: base ? chatWsUrlFor(base) : "",
+    endpoint: {
+      healthy: Boolean(base),
+      source: chatEndpointState.source,
+      error: chatEndpointState.error,
+      candidates: chatEndpointState.candidates,
+      checkedAt: chatEndpointState.at ? new Date(chatEndpointState.at).toISOString() : "",
+    },
     channel: CHAT_CHANNEL_NAME,
     channelId: CHAT_CHANNEL_ID,
     fileTtlMs: CHAT_FILE_TTL_MS,
@@ -6619,6 +7342,55 @@ app.get("/api/chat/config", (req, res) => {
     defaultStudio: CHAT_DEFAULT_STUDIO_ID,
     defaultStudioSlug: CHAT_DEFAULT_STUDIO_SLUG,
   });
+});
+
+/**
+ * Endpoint diagnostics and manual override. The override is written to
+ * settings so a member whose tunnel URL moved can fix the app from the UI
+ * instead of waiting for a new build.
+ */
+app.get("/api/chat/endpoints", async (req, res) => {
+  const base = await resolveChatBase(String(req.query.probe || "") === "1");
+  res.json({
+    ok: true,
+    serverUrl: base,
+    healthy: Boolean(base),
+    source: chatEndpointState.source,
+    error: chatEndpointState.error,
+    candidates: chatEndpointState.candidates,
+    checkedAt: chatEndpointState.at ? new Date(chatEndpointState.at).toISOString() : "",
+  });
+});
+
+app.post("/api/chat/endpoints", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const settings = await getSettings();
+    const next = { ...(settings.chat || {}) };
+    if (body.serverUrl !== undefined) next.serverUrl = normalizeChatBase(body.serverUrl);
+    if (Array.isArray(body.lanEndpoints)) {
+      next.lanEndpoints = body.lanEndpoints.map(normalizeChatBase).filter(Boolean);
+    }
+    if (Array.isArray(body.extraEndpoints)) {
+      next.extraEndpoints = body.extraEndpoints.map(normalizeChatBase).filter(Boolean);
+    }
+    if (body.discoveryUrl !== undefined) {
+      next.discoveryUrl = String(body.discoveryUrl || "").trim();
+    }
+    await saveSettings({ chat: next });
+    chatTokenCache = { token: "", at: 0, base: "" };
+    const base = await resolveChatBase(true);
+    res.json({
+      ok: Boolean(base),
+      serverUrl: base,
+      healthy: Boolean(base),
+      source: chatEndpointState.source,
+      error: chatEndpointState.error,
+      candidates: chatEndpointState.candidates,
+    });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
 });
 
 function chatRecordEntries(data) {
@@ -6695,6 +7467,9 @@ function chatStudioFromRow(row, channelRows) {
     mainChannel: main?.id || mainId || "",
     channels,
     members: Number(row.members || 0),
+    // A passworded guild only ever advertises that it is locked; the hash stays
+    // on the server record.
+    locked: guildIsLocked(row),
     createdAt: row.__created_at || "",
   };
 }
@@ -6981,6 +7756,7 @@ app.post("/api/chat/studios", async (req, res) => {
         d: String(body.description || "A Creator Studio community hub").slice(0, 240),
         main: mainId,
         pos: 0,
+        ...(guildPasswordHash(slug, body.password) ? { lock: 1, ph: guildPasswordHash(slug, body.password) } : {}),
       },
     });
     const studio = {
@@ -6992,6 +7768,7 @@ app.post("/api/chat/studios", async (req, res) => {
       mainChannel: mainId,
       channels: [chatChannelFromRow({ id: mainId, n: mainName, t: "global", sv: slug, studio: studioId, d: name + " main channel", pos: 0 })],
       members: 1,
+      locked: Boolean(guildPasswordHash(slug, body.password)),
       createdAt: created.__created_at || "",
     };
     await saveChatProfilePatch(owner, {
@@ -7026,6 +7803,30 @@ app.post("/api/chat/studios/join", async (req, res) => {
     }
     const role =
       studio.owner.toLowerCase() === username.toLowerCase() ? "owner" : "member";
+    // A passworded guild only opens with its password - except for somebody who
+    // is already recorded as a member of it (the app rejoins on launch, and that
+    // must not ask again).
+    const alreadyIn = currentStudio === studio.id;
+    if (studio.locked && !alreadyIn && role !== "owner") {
+      let studioRow = null;
+      try {
+        studioRow = await chatServerFetch(
+          "/api/bitboy_chat_channels/" + encodeURIComponent(studio.id),
+          { timeoutMs: 12000 },
+        );
+      } catch {
+        studioRow = null;
+      }
+      const storedHash = String(studioRow?.ph || "");
+      const supplied = String(body.password || "");
+      if (!storedHash || !guildPasswordMatches(studio.slug, supplied, storedHash)) {
+        return res.status(403).json({
+          error: "This guild is password protected.",
+          locked: true,
+          studio: { id: studio.id, slug: studio.slug, name: studio.name },
+        });
+      }
+    }
     await saveChatProfilePatch(username, {
       studio: studio.id,
       studioSlug: studio.slug,
@@ -7856,6 +8657,39 @@ app.get("/api/chat/members", async (req, res) => {
       if (a.online !== b.online) return a.online ? -1 : 1;
       return String(a.name || a.username).localeCompare(String(b.name || b.username));
     });
+
+    // Who is hosting a Unity session right now. A fresh directory heartbeat
+    // also proves the member is alive, which is more honest than a stale
+    // presence row, and hosts sort above everyone else in the applet.
+    try {
+      const sessions = await readCollabDirectory();
+      if (sessions.length) {
+        const byUser = new Map(
+          sessions.map((session) => [String(session.username || "").toLowerCase(), session]),
+        );
+        for (const member of members) {
+          const session = byUser.get(String(member.username || "").toLowerCase());
+          if (!session) continue;
+          member.hosting = {
+            roomId: session.roomId,
+            projectName: session.projectName,
+            hostBase: session.hostBase,
+            locked: session.locked,
+            openHouse: session.openHouse,
+            unityPort: session.unityPort,
+            version: session.version,
+            at: session.at,
+          };
+          member.online = true;
+        }
+        members.sort((a, b) => {
+          if (a.self !== b.self) return a.self ? -1 : 1;
+          if (Boolean(a.hosting) !== Boolean(b.hosting)) return a.hosting ? -1 : 1;
+          if (a.online !== b.online) return a.online ? -1 : 1;
+          return String(a.name || a.username).localeCompare(String(b.name || b.username));
+        });
+      }
+    } catch {}
 
     const payload = {
       ok: true,
@@ -11763,25 +12597,43 @@ function execText(command, timeout = 12000) {
   });
 }
 
+/**
+ * Project roots of the running Unity editors.
+ *
+ * An editor launched from Unity Hub or from a shortcut often has no
+ * `-projectPath` at all, and a freshly created one carries `-createproject`,
+ * which is why the applet used to list no instances while two editors were
+ * plainly open. Asset-import workers and the licensing client are filtered
+ * out: only the process with an interleaved argument list is the editor.
+ */
 async function unityProcessProjects() {
   const projects = [];
+  const seen = new Set();
+  const push = (pid, root) => {
+    if (!root) return;
+    const resolved = path.resolve(root);
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    projects.push({ processId: Number.isFinite(pid) ? pid : null, root: resolved });
+  };
   if (process.platform === "win32") {
     const text = await execText("wmic process where \"name='Unity.exe'\" get CommandLine,ProcessId /format:csv");
     if (!text.trim()) return projects;
     for (const line of text.split(/\r?\n/)) {
-      if (!line.includes("-projectPath")) continue;
-      const match = line.match(/-projectPath\s+(?:"([^"]+)"|([^\s,]+))/i);
+      // Workers and the licensing client are Unity.exe too, but they never own
+      // the project window and their command line carries -batchMode / -adb2.
+      if (/-batchMode/i.test(line) || /-adb2/i.test(line)) continue;
+      const match = line.match(/-(?:projectPath|createproject|projectpath)\s+(?:"([^"]+)"|([^\s,]+))/i);
       if (!match) continue;
-      const root = match[1] || match[2];
       const pid = Number(line.trim().split(",").pop());
-      if (root) projects.push({ processId: Number.isFinite(pid) ? pid : null, root: path.resolve(root) });
+      push(pid, match[1] || match[2]);
     }
   } else {
     const text = await execText("ps -ax -o pid=,command=");
     for (const line of text.split(/\r?\n/)) {
-      if (!/Unity/i.test(line)) continue;
+      if (!/Unity/i.test(line) || /-batchMode/i.test(line)) continue;
       const match = line.match(/-projectPath\s+(?:"([^"]+)"|([^\s]+))/i);
-      if (match) projects.push({ processId: Number(line.trim().split(/\s+/)[0]), root: path.resolve(match[1] || match[2]) });
+      if (match) push(Number(line.trim().split(/\s+/)[0]), match[1] || match[2]);
     }
   }
   return projects;
