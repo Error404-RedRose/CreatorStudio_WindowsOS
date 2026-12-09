@@ -6,6 +6,8 @@ import { spawn, exec as execCommand, execFile } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { guildPasswordHash, guildPasswordMatches, guildIsLocked } from "./guild-password.mjs";
+import { parseUnityProcessList } from "./unity-detect.mjs";
+import { buildMcpRegistry } from "./mcp-registry.mjs";
 import fs from "node:fs/promises";
 import fssync from "node:fs";
 import os from "node:os";
@@ -12660,35 +12662,58 @@ function execText(command, timeout = 12000) {
  * plainly open. Asset-import workers and the licensing client are filtered
  * out: only the process with an interleaved argument list is the editor.
  */
+function canonicalUnityRoot(root) {
+  try {
+    return fssync.realpathSync.native(root);
+  } catch {
+    return path.resolve(root);
+  }
+}
+
 async function unityProcessProjects() {
   const projects = [];
   const seen = new Set();
+  // Windows can hand back an 8.3 short name (ADMINI~1) while the bridge reports
+  // the long path, which would list one editor twice and never match its bridge.
   const push = (pid, root) => {
     if (!root) return;
-    const resolved = path.resolve(root);
-    if (seen.has(resolved)) return;
-    seen.add(resolved);
+    const resolved = canonicalUnityRoot(root);
+    if (seen.has(resolved.toLowerCase())) return;
+    seen.add(resolved.toLowerCase());
     projects.push({ processId: Number.isFinite(pid) ? pid : null, root: resolved });
   };
-  if (process.platform === "win32") {
-    const text = await execText("wmic process where \"name='Unity.exe'\" get CommandLine,ProcessId /format:csv");
-    if (!text.trim()) return projects;
-    for (const line of text.split(/\r?\n/)) {
-      // Workers and the licensing client are Unity.exe too, but they never own
-      // the project window and their command line carries -batchMode / -adb2.
-      if (/-batchMode/i.test(line) || /-adb2/i.test(line)) continue;
-      const match = line.match(/-(?:projectPath|createproject|projectpath)\s+(?:"([^"]+)"|([^\s,]+))/i);
-      if (!match) continue;
-      const pid = Number(line.trim().split(",").pop());
-      push(pid, match[1] || match[2]);
+
+  // Windows: `wmic` was removed from recent builds, so the first reader is a
+  // CIM query through PowerShell (the script is base64 encoded so no shell
+  // quoting can mangle it); wmic stays as a fallback for older machines.
+  // Linux: `ps` with a `pgrep` fallback for systems where the argv column is
+  // trimmed at a fixed width.
+  const cimScript =
+    "Get-CimInstance Win32_Process -Filter \"Name='Unity.exe'\" | " +
+    "ForEach-Object { \"{0}|{1}\" -f $_.ProcessId, $_.CommandLine }";
+  const sources =
+    process.platform === "win32"
+      ? [
+          () => execText("powershell -NoProfile -NonInteractive -EncodedCommand " + Buffer.from(cimScript, "utf16le").toString("base64"), 15000),
+          () => execText("wmic process where \"name='Unity.exe'\" get CommandLine,ProcessId /format:csv", 15000),
+        ]
+      : [
+          () => execText("ps -eo pid=,args=", 8000),
+          () => execText("pgrep -af Unity", 8000),
+        ];
+
+  for (const source of sources) {
+    let text = "";
+    try {
+      text = await source();
+    } catch {
+      text = "";
     }
-  } else {
-    const text = await execText("ps -ax -o pid=,command=");
-    for (const line of text.split(/\r?\n/)) {
-      if (!/Unity/i.test(line) || /-batchMode/i.test(line)) continue;
-      const match = line.match(/-projectPath\s+(?:"([^"]+)"|([^\s]+))/i);
-      if (match) push(Number(line.trim().split(/\s+/)[0]), match[1] || match[2]);
-    }
+    if (!text.trim()) continue;
+    for (const item of parseUnityProcessList(text, process.platform)) push(item.processId, item.root);
+    // The first reader that finds anything is authoritative; asking the second
+    // one would only risk double-listing the same editors.
+    if (projects.length) break;
   }
   return projects;
 }
@@ -12735,7 +12760,7 @@ app.get("/api/unity/instances", async (req, res) => {
       });
     }
     for (const bridge of bridges) {
-      const root = bridge.state.projectRoot ? path.resolve(bridge.state.projectRoot) : "";
+      const root = bridge.state.projectRoot ? canonicalUnityRoot(bridge.state.projectRoot) : "";
       if (!root) continue;
       const key = root.toLowerCase();
       const existing = byRoot.get(key);
@@ -12758,6 +12783,124 @@ app.get("/api/unity/instances", async (req, res) => {
       packagePath: UNITY_PACKAGE_PATH,
       ports: bridges.map((item) => item.port),
     });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/**
+ * The MCP registry. Read-only: what the studio runs, over which transport, and
+ * whether each server answers right now. Tool lists come from the live servers
+ * where there is one to ask, so the panel can never show a stale menu.
+ */
+/**
+ * DeepSeek Harness, read-only for now.
+ *
+ * DSH is the harness the operator actually works in, so the app should know it
+ * is installed, which profiles exist, where its sessions live and which skills
+ * it carries - instead of that knowledge living only in a console paste. This is
+ * detection: no session is started and nothing in the DSH profile is written.
+ */
+app.get("/api/dsh/status", async (req, res) => {
+  try {
+    const home = process.env.DSH_HOME || path.join(os.homedir(), ".dsh");
+    const readDir = async (dir) => {
+      try {
+        const items = await fs.readdir(dir, { withFileTypes: true });
+        return items.filter((item) => item.isDirectory()).map((item) => item.name);
+      } catch {
+        return [];
+      }
+    };
+    const profileNames = await readDir(path.join(home, "profiles"));
+    const profiles = [];
+    for (const name of profileNames) {
+      let summary = { name, title: name, description: "" };
+      try {
+        const raw = await fs.readFile(path.join(home, "profiles", name, "package.json"), "utf8");
+        const parsed = JSON.parse(raw);
+        summary = {
+          name,
+          title: String(parsed.title || parsed.name || name),
+          description: String(parsed.description || ""),
+        };
+      } catch {
+        /* a profile without a readable package.json is still a profile */
+      }
+      profiles.push(summary);
+    }
+    const skillNames = await readDir(path.join(home, "skills"));
+    const skills = [];
+    for (const name of skillNames) {
+      let description = "";
+      try {
+        const text = await fs.readFile(path.join(home, "skills", name, "SKILL.md"), "utf8");
+        const match = text.match(/^---[\s\S]*?description:\s*(.+)$/im);
+        if (match) description = match[1].trim();
+      } catch {
+        /* description is optional */
+      }
+      skills.push({ name, description });
+    }
+    const workspaceDirs = await readDir(path.join(home, "sessions"));
+    let sessionCount = 0;
+    for (const dir of workspaceDirs.slice(0, 40)) {
+      sessionCount += (await readDir(path.join(home, "sessions", dir))).length;
+    }
+    const installRoots = [
+      path.join(process.env.LOCALAPPDATA || "", "Programs", "DeepSeek Harness"),
+      path.join(process.env.PROGRAMFILES || "", "DeepSeek Harness"),
+    ];
+    let installed = false;
+    let installPath = "";
+    for (const candidate of installRoots) {
+      if (!candidate) continue;
+      if (fssync.existsSync(candidate)) {
+        installed = true;
+        installPath = candidate;
+        break;
+      }
+    }
+    res.json({
+      installed,
+      installPath,
+      home,
+      reachable: fssync.existsSync(home),
+      profiles,
+      skills,
+      sessions: { workspaces: workspaceDirs.length, sampled: sessionCount },
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get("/api/mcp/registry", async (req, res) => {
+  try {
+    const tokenFile = path.join(DATA_DIR, "secrets", "bridge-token");
+    const registry = await buildMcpRegistry({
+      probes: {
+        sceneToolsReady: async () => fssync.existsSync(tokenFile) && fssync.existsSync(MCP_SERVER),
+        unityPorts: async () => (await unityBridgePorts()).map((item) => item.port),
+        // The Blender add-on listens on 9876 unless DSH_BLENDER_PORT says
+        // otherwise; report the configured port and let the TCP probe decide.
+        blenderPort: async () => Number(process.env.DSH_BLENDER_PORT || 9876),
+      },
+      toolLists: {
+        scene: [
+          "scene_inspect",
+          "object_create",
+          "object_update",
+          "material_assign",
+          "scene_snapshot",
+          "scene_validate",
+        ],
+        unity: ["unity_ping", "unity_scene_hierarchy", "unity_object_create", "unity_screenshot", "unity_console_logs"],
+        blender: ["blender_ping", "blender_scene_info", "blender_execute", "blender_view_screenshot", "blender_export_to_unity"],
+        memory: ["memory_search", "memory_sessions", "overdrive_search", "overdrive_read"],
+      },
+    });
+    res.json(registry);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
