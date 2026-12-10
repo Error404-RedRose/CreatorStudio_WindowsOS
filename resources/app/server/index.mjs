@@ -8,6 +8,8 @@ import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { guildPasswordHash, guildPasswordMatches, guildIsLocked } from "./guild-password.mjs";
 import { parseUnityProcessList } from "./unity-detect.mjs";
 import { buildMcpRegistry } from "./mcp-registry.mjs";
+import { applySceneDeltas, emptySceneState, sceneDeltasSince } from "./scene-delta.mjs";
+import { startSceneDeltaPoller } from "./scene-delta-poller.mjs";
 import fs from "node:fs/promises";
 import fssync from "node:fs";
 import os from "node:os";
@@ -167,7 +169,18 @@ const speechService = createSpeechService({
     }
   },
 });
-const collabService = createCollabService({ dataDir: DATA_DIR, appRoot: APP_ROOT, log });
+const collabService = createCollabService({
+  dataDir: DATA_DIR,
+  appRoot: APP_ROOT,
+  log,
+  // A member only ever learns the host's collab port, so the room's scene
+  // deltas are served from there rather than from this app's HTTP port.
+  sceneDeltas: (roomId, since) => {
+    const state = sceneDeltaRooms.get(roomId);
+    if (!state) return { version: 0, objects: [], full: true };
+    return sceneDeltasSince(state, since);
+  },
+});
 const serverControl = createServerControl({
   dataDir: DATA_DIR,
   log,
@@ -649,6 +662,103 @@ app.post("/api/collab/signal", async (req, res) => {
       },
     });
     res.json({ ok: true });
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+
+/**
+ * Scene deltas for members the host's LAN port cannot reach.
+ *
+ * The same deltas the LAN route serves are mirrored through the cloud as small
+ * messages, so a remote member gets object changes without a WebRTC change. The
+ * payload is deliberately tiny (paths plus changed fields), which is what keeps
+ * this off the metered path that bulk files must not use.
+ */
+const COLLAB_SCENE_KIND = "scene-delta";
+const collabSceneChannel = (roomId) => "collab-scene:" + roomId;
+
+/** Post one batch of deltas to the room's cloud channel. Shared by the route and
+ *  the host's own poller, so a LAN session and a remote one see the same stream. */
+async function postSceneRelay(roomId, from, deltas) {
+  const batch = Array.isArray(deltas) ? deltas.slice(0, 200) : [];
+  if (!batch.length) return 0;
+  const channel = collabSceneChannel(roomId);
+  await chatServerFetch("/api/bitboy_chat_channels", {
+    method: "POST",
+    timeoutMs: 12000,
+    body: { id: channel, n: channel, t: "global", sv: "collab", d: "Creator Studio scene deltas", pos: 0 },
+  }).catch(() => null);
+  await chatServerFetch("/api/bitboy_chat_messages", {
+    method: "POST",
+    timeoutMs: 12000,
+    body: {
+      ch: channel,
+      i: Date.now(),
+      u: String(from || "host"),
+      t: COLLAB_SCENE_KIND,
+      kind: COLLAB_SCENE_KIND,
+      m: JSON.stringify({ deltas: batch }),
+      to: "*",
+    },
+  });
+  return batch.length;
+}
+
+/** Room scene-delta batches, kept in the same store the LAN route reads. */
+app.post("/api/collab/scene-relay", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const roomId = String(body.roomId || "").trim();
+    if (!roomId) return res.status(400).json({ error: "roomId is required" });
+    const posted = await postSceneRelay(roomId, body.from, body.deltas);
+    res.json({ ok: true, posted });
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+
+app.get("/api/collab/scene-relay", async (req, res) => {
+  try {
+    const roomId = String(req.query.roomId || "").trim();
+    const since = Number(req.query.since || 0) || 0;
+    if (!roomId) return res.status(400).json({ error: "roomId is required" });
+    const channel = collabSceneChannel(roomId);
+    const data = await chatServerFetch(
+      "/api/channels/" + encodeURIComponent(channel) + "/messages?newest=1&limit=60",
+      { timeoutMs: 12000 },
+    );
+    const rows = Array.isArray(data?.messages) ? data.messages : [];
+    // The cloud returns the newest page first; deltas must be merged oldest first
+    // or the last write wins with a stale value.
+    rows.sort((a, b) => Number(a.idx || a.i || 0) - Number(b.idx || b.i || 0));
+    const state = sceneDeltaRooms.get(roomId) || emptySceneState();
+    let applied = 0;
+    let newest = since;
+    for (const row of rows) {
+      const idx = Number(row.idx || row.i || row.ts || 0);
+      if (idx <= since) continue;
+      if (newest < idx) newest = idx;
+      let payload = null;
+      try {
+        payload = JSON.parse(String(row.m || row.msg || ""));
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(payload?.deltas)) continue;
+      const result = applySceneDeltas(state, payload.deltas);
+      sceneDeltaRooms.set(roomId, result.state);
+      applied += result.applied;
+    }
+    const current = sceneDeltaRooms.get(roomId) || emptySceneState();
+    res.json({
+      ok: true,
+      roomId,
+      version: current.version,
+      applied,
+      newest,
+      objects: Object.values(current.objects || {}),
+    });
   } catch (error) {
     res.status(502).json({ error: error.message });
   }
@@ -4717,6 +4827,165 @@ app.post("/api/speech/start", async (req, res) => {
 app.post("/api/speech/stop", async (req, res) => {
   try {
     res.json(await speechService.stop());
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+/**
+ * Speech-to-text captions for a media file.
+ *
+ * The Video applet uses this to produce SRT/WebVTT beside a project. It runs the
+ * local engine in its file mode, so a running dictation session is untouched.
+ */
+/**
+ * Scene deltas: the object-level half of the collaboration sync.
+ *
+ * The file sync tells a member what changed; a delta tells them where an object
+ * moved, so the Scene view can follow without a full asset refresh. The editor
+ * posts, the app keeps the latest value per object per session, a member polls
+ * with the version it already has.
+ */
+const sceneDeltaRooms = new Map();
+/** One poller per hosted room: it pulls the bridge's deltas into the store above. */
+const sceneDeltaPollers = new Map();
+
+/**
+ * Start pulling deltas for a room from the host's own editor.
+ *
+ * The applet calls this after publishing a session; stopping is idempotent so a
+ * room can be watched, unwatched and re-watched without leaking timers.
+ */
+app.post("/api/collab/scene-delta/watch", async (req, res) => {
+  try {
+    const roomId = String(req.body?.roomId || "").trim();
+    if (!roomId) return res.status(400).json({ error: "roomId is required" });
+    const requested = Number(req.body?.port || 0);
+    const port = requested || (await unityBridgePorts())[0]?.port || 0;
+    if (!port) return res.status(409).json({ error: "No Unity editor bridge is running." });
+    sceneDeltaPollers.get(roomId)?.stop();
+    const poller = startSceneDeltaPoller({
+      roomId,
+      port,
+      apply: (id, deltas) => {
+        const current = sceneDeltaRooms.get(id) || emptySceneState();
+        const result = applySceneDeltas(current, deltas);
+        sceneDeltaRooms.set(id, result.state);
+        // Mirror to the cloud so members who cannot reach this LAN port still
+        // follow the scene. Fire and forget: a relay failure must not stall the
+        // host's own view.
+        void postSceneRelay(id, "host", deltas).catch(() => null);
+        return result;
+      },
+      onError: (id, message) => log("warn", "collab", "scene delta bridge unavailable", { roomId: id, message }),
+    });
+    sceneDeltaPollers.set(roomId, poller);
+    res.json({ ok: true, roomId, port });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.delete("/api/collab/scene-delta/watch", async (req, res) => {
+  const roomId = String(req.query.roomId || "").trim();
+  sceneDeltaPollers.get(roomId)?.stop();
+  sceneDeltaPollers.delete(roomId);
+  res.json({ ok: true, roomId });
+});
+
+app.post("/api/collab/scene-delta", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const roomId = String(body.roomId || "").trim();
+    if (!roomId) return res.status(400).json({ error: "roomId is required" });
+    const deltas = Array.isArray(body.deltas) ? body.deltas : Array.isArray(body.delta) ? body.delta : [];
+    const current = sceneDeltaRooms.get(roomId) || emptySceneState();
+    const result = applySceneDeltas(current, deltas);
+    sceneDeltaRooms.set(roomId, result.state);
+    res.json({ ok: true, version: result.state.version, applied: result.applied });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+/**
+ * Apply this room's deltas to a member's own editor.
+ *
+ * The member's applet calls this with its own bridge port; every object that has
+ * a transform in the store is set through the bridge's `set_transform` command.
+ * Objects the editor does not have are counted as skipped rather than failing the
+ * whole batch, so one missing prefab cannot block a session.
+ */
+app.post("/api/collab/scene-delta/apply", async (req, res) => {
+  try {
+    const roomId = String(req.body?.roomId || "").trim();
+    if (!roomId) return res.status(400).json({ error: "roomId is required" });
+    const requested = Number(req.body?.port || 0);
+    const port = requested || (await unityBridgePorts())[0]?.port || 0;
+    if (!port) return res.status(409).json({ error: "No Unity editor bridge is running." });
+
+    const state = sceneDeltaRooms.get(roomId) || emptySceneState();
+    const objects = Object.values(state.objects);
+    let applied = 0;
+    const skipped = [];
+    for (const object of objects) {
+      if (!object.position && !object.rotation && !object.scale) continue;
+      const payload = {
+        action: "set_transform",
+        path: object.path,
+        x: object.position?.[0] ?? 0,
+        y: object.position?.[1] ?? 0,
+        z: object.position?.[2] ?? 0,
+        rx: object.rotation?.[0] ?? 0,
+        ry: object.rotation?.[1] ?? 0,
+        rz: object.rotation?.[2] ?? 0,
+        sx: object.scale?.[0] ?? 1,
+        sy: object.scale?.[1] ?? 1,
+        sz: object.scale?.[2] ?? 1,
+      };
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/command`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(6000),
+        });
+        const result = await response.json().catch(() => ({}));
+        if (result?.ok) applied += 1;
+        else skipped.push({ path: object.path, reason: String(result?.message || "rejected") });
+      } catch (error) {
+        skipped.push({ path: object.path, reason: error.message });
+      }
+    }
+    res.json({ ok: true, roomId, port, applied, skipped: skipped.slice(0, 20), total: objects.length });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get("/api/collab/scene-delta", async (req, res) => {
+  try {
+    const roomId = String(req.query.roomId || "").trim();
+    if (!roomId) return res.status(400).json({ error: "roomId is required" });
+    const since = Math.max(0, Number(req.query.since || 0));
+    const state = sceneDeltaRooms.get(roomId) || emptySceneState();
+    const payload = sceneDeltasSince(state, since);
+    res.json({ ok: true, roomId, ...payload, objects: state.objects ? Object.values(state.objects) : [] });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post("/api/speech/captions", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await speechService.captions({
+      file: String(body.path || body.file || ""),
+      format: String(body.format || "srt"),
+      model: String(body.model || ""),
+      maxSeconds: Number(body.maxSeconds || 0),
+    });
+    res.status(result.ok ? 200 : 400).json(result);
   } catch (error) {
     res.status(500).json({ ok: false, error: error.message });
   }

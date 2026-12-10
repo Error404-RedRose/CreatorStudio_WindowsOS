@@ -927,6 +927,73 @@ export function createSpeechService({ dataDir, getConfig, onTranscript }) {
     return ready;
   }
 
+  /**
+   * Transcribe a media file into subtitles.
+   *
+   * Runs the same engine in its file mode (`--file`), which never touches the
+   * microphone, the mutex or the overlay, so a running dictation session is not
+   * disturbed. The path is clamped to a file that exists and has a media
+   * extension, and stdout is returned verbatim: the formatting rules live in one
+   * place, the script and server/captions.mjs agree.
+   */
+  async function captions({ file, format = "srt", model = "", maxSeconds = 0 } = {}) {
+    const requested = String(file || "").trim();
+    if (!requested) return { ok: false, error: "Choose a media file first." };
+    const absolute = path.resolve(requested);
+    if (!fsSync.existsSync(absolute) || !fsSync.statSync(absolute).isFile()) {
+      return { ok: false, error: "That file does not exist: " + absolute };
+    }
+    const allowed = /\.(wav|mp3|m4a|aac|ogg|flac|opus|webm|mp4|mov|mkv|avi)$/i;
+    if (!allowed.test(absolute)) {
+      return { ok: false, error: "Captions need an audio or video file (wav, mp3, m4a, webm, mp4, mov, ...)." };
+    }
+    if (!runtimeAvailable()) {
+      return { ok: false, error: "The speech engine is not installed. Run tools/speech/setup.bat." };
+    }
+    const python = resolvePython();
+    const script = path.join(APP_ROOT, "tools", "speech", "twix_speech.py");
+    if (!fsSync.existsSync(script)) return { ok: false, error: "twix_speech.py is missing from this build." };
+
+    const args = [script, "--file", absolute, "--format", format === "vtt" ? "vtt" : "srt", "--no-beep"];
+    if (model) args.push("--model", String(model));
+    if (Number(maxSeconds) > 0) args.push("--max-seconds", String(Number(maxSeconds)));
+
+    return await new Promise((resolve) => {
+      const child = spawn(python, args, { cwd: APP_ROOT, windowsHide: true, env: { ...process.env, ...speechLibraryEnv() } });
+      let out = "";
+      let err = "";
+      let settled = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+      const timer = setTimeout(() => {
+        try { child.kill(); } catch {}
+        finish({ ok: false, error: "Transcription timed out after 10 minutes." });
+      }, 10 * 60 * 1000);
+      child.stdout.on("data", (chunk) => { out += String(chunk); });
+      child.stderr.on("data", (chunk) => { err += String(chunk); });
+      child.on("error", (error) => finish({ ok: false, error: "Could not start the speech engine: " + error.message }));
+      child.on("close", (code) => {
+        if (code !== 0) {
+          finish({ ok: false, error: (err || "The speech engine exited with code " + code).split("\n").slice(-4).join(" ") });
+          return;
+        }
+        const subtitles = out.trim();
+        finish({
+          ok: true,
+          format: format === "vtt" ? "vtt" : "srt",
+          subtitles: subtitles ? subtitles + "\n" : "",
+          cues: (subtitles.match(/-->/g) || []).length,
+          file: path.basename(absolute),
+          log: err.split("\n").filter((line) => line.startsWith("[")).slice(-3),
+        });
+      });
+    });
+  }
+
   async function start() {
     requested = true;
     // A user-initiated start is also a retry. If the engine was paused because
@@ -1083,5 +1150,5 @@ export function createSpeechService({ dataDir, getConfig, onTranscript }) {
   }, 20000);
   startupPrepareTimer.unref?.();
 
-  return { prepare, start, stop, restart, status, listDevices };
+  return { prepare, start, stop, restart, status, listDevices, captions };
 }

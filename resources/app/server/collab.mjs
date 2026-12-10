@@ -79,7 +79,7 @@ async function scanProject(root, { hash = true, maxFiles = 60000 } = {}) {
 
 
 
-export function createCollabService({ dataDir, appRoot, log = () => null }) {
+export function createCollabService({ dataDir, appRoot, log = () => null, sceneDeltas = null }) {
   const collabDir = path.join(dataDir, "collab");
   const roomsFile = path.join(collabDir, "rooms.json");
   const snapshotsDir = path.join(collabDir, "checkpoints");
@@ -770,6 +770,18 @@ export function createCollabService({ dataDir, appRoot, log = () => null }) {
         author: body.author || body.username,
       });
       res.json({ ok: true, ...result });
+    } catch (error) {
+      res.status(400).json({ error: error.message });
+    }
+  });
+
+  remoteRouter.get("/scene-delta", async (req, res) => {
+    try {
+      const room = await requireRoom(String(req.query.roomId || ""), tokenOf(req));
+      if (!sceneDeltas) return res.json({ ok: true, roomId: room.id, version: 0, objects: [] });
+      const since = Math.max(0, Number(req.query.since || 0));
+      const payload = sceneDeltas(room.id, since);
+      res.json({ ok: true, roomId: room.id, ...payload });
     } catch (error) {
       res.status(400).json({ error: error.message });
     }

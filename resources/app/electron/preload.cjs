@@ -55,6 +55,7 @@ contextBridge.exposeInMainWorld("twixDesktop", {
   pasteClipboard: () => ipcRenderer.invoke("edit:paste"),
   pickDirectory: () => ipcRenderer.invoke("dialog:openDirectory"),
   pickImages: () => ipcRenderer.invoke("dialog:openImages"),
+  pickMediaFile: () => ipcRenderer.invoke("dialog:openMedia"),
   saveTextFile: (defaultName, content, filters) => ipcRenderer.invoke("file:saveText", { defaultName, content, filters }),
   saveBinaryFile: (defaultName, data, filters) => ipcRenderer.invoke("file:saveBinary", { defaultName, data, filters }),
   openTextFile: (filters) => ipcRenderer.invoke("file:openText", { filters }),

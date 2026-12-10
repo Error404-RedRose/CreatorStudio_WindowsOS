@@ -23,6 +23,8 @@ function currentMode(app) {
   return "packaged";
 }
 
+const APP_UPDATES_SAFE = [];
+
 function registerUpdateHandlers({ app, ipcMain, path, fs, spawn, mainLog }) {
   let cache = null;
   let cacheAt = 0;
@@ -517,6 +519,38 @@ function registerUpdateHandlers({ app, ipcMain, path, fs, spawn, mainLog }) {
       let helper = helperSource;
       let launch = null;
       if (process.platform === "win32") {
+        // Prefer the real update window: a copied exe with a progress bar,
+        // a cancel that leaves the install untouched, and an error state.
+        // The PowerShell helper stays as the fallback for one cycle, and for
+        // builds that do not carry the updater.
+        const windowSource = path.join(process.resourcesPath || "", "updater", "CreatorStudioUpdater.exe");
+        if (fs.existsSync(windowSource)) {
+          const windowDir = path.join(app.getPath("temp"), "creator-studio-updater");
+          fs.mkdirSync(windowDir, { recursive: true });
+          const updater = path.join(windowDir, "CreatorStudioUpdater.exe");
+          fs.copyFileSync(windowSource, updater);
+          const notes = JSON.stringify(
+            (APP_UPDATES_SAFE || []).slice(0, 5).map((entry) => ({ version: entry.version, title: entry.title })),
+          );
+          const child = spawn(
+            updater,
+            [
+              "--install-dir", installDir,
+              "--exe-name", UPDATE_EXE_NAME,
+              "--repo", UPDATE_REPO,
+              "--branch", UPDATE_BRANCH,
+              "--parent-pid", String(process.pid),
+              "--expected-version", String(status.remoteVersion || ""),
+              "--notes", notes,
+            ],
+            { cwd: windowDir, detached: true, stdio: "ignore", windowsHide: false },
+          );
+          child.unref();
+          if (child.pid) {
+            return { ok: true, launched: true, method: "window", pid: child.pid };
+          }
+          // Fall through to PowerShell if the window could not start.
+        }
         const tempRoot = fs.mkdtempSync(path.join(app.getPath("temp"), "creator-studio-update-"));
         helper = path.join(tempRoot, "update-helper.ps1");
         fs.copyFileSync(helperSource, helper);

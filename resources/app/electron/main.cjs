@@ -780,6 +780,22 @@ ipcMain.handle("file:openText", async (_event, payload = {}) => {
   if (stat.size > 100 * 1024 * 1024) throw new Error("File is larger than 100 MB.");
   return { path: filePath, name: path.basename(filePath), content: fs.readFileSync(filePath, "utf8") };
 });
+ipcMain.handle("dialog:openMedia", async () => {
+  // Captions need a real path: the speech engine reads the file itself, so the
+  // dialog returns the path and never loads the media into memory.
+  if (!mainWindow) return null;
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: "Choose a media file for captions",
+    properties: ["openFile"],
+    filters: [
+      { name: "Media", extensions: ["wav", "mp3", "m4a", "aac", "ogg", "flac", "opus", "webm", "mp4", "mov", "mkv", "avi"] },
+      { name: "All files", extensions: ["*"] },
+    ],
+  });
+  if (result.canceled || !result.filePaths.length) return null;
+  const filePath = result.filePaths[0];
+  return { path: filePath, name: path.basename(filePath) };
+});
 ipcMain.handle("dialog:openImages", async () => {
   if (!mainWindow) return [];
   const result = await dialog.showOpenDialog(mainWindow, {

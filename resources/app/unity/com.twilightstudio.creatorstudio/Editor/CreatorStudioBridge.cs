@@ -427,6 +427,13 @@ namespace TwilightStudio.CreatorStudio
                 return JsonUtility.ToJson(BuildState());
             }
 
+            if (path == "/scene-delta")
+            {
+                // Scene deltas live in their own file so the ticker can be small;
+                // the bridge only routes to it.
+                return CreatorStudioSceneDelta.BuildPayloadJson(request.QueryString["since"]);
+            }
+
             if (path == "/console")
             {
                 int limit = Mathf.Clamp(ParseInt(request.QueryString["limit"], 80), 1, 200);
@@ -1766,6 +1773,10 @@ namespace TwilightStudio.CreatorStudio
         static GameObject FindByPath(string path)
         {
             if (string.IsNullOrEmpty(path)) return null;
+            // Scene deltas publish hierarchy paths as "/Root/Child"; accept that
+            // form as well as the older "Root/Child".
+            path = path.Trim('/');
+            if (path.Length == 0) return null;
             var parts = path.Split('/');
             GameObject current = null;
             foreach (var root in SceneManager.GetActiveScene().GetRootGameObjects())

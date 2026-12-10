@@ -1440,6 +1440,92 @@ def acquire_single_instance() -> bool:
     return True
 
 
+def transcribe_file(args) -> int:
+    """Transcribe a media file to SRT or WebVTT on stdout.
+
+    faster-whisper decodes the file itself (PyAV), so a WebM/MP4 needs no ffmpeg
+    on the machine. Segment timing comes from the model; formatting matches
+    server/captions.mjs so the applet and this script agree byte for byte.
+    """
+    path = os.path.abspath(args.file)
+    if not os.path.isfile(path):
+        print(f"[Error] No such file: {path}", file=sys.stderr)
+        return 2
+    # Progress lines must not become subtitles: keep the real stdout for the
+    # subtitle text only and send everything the engine logs to stderr.
+    real_stdout = sys.stdout
+    started = time.time()
+    sys.stdout = sys.stderr
+    log(f"[Init] Transcribing {path} with {args.model} on {args.device}.")
+    model = load_model(args.model, args.device)
+    segments, info = model.transcribe(
+        path,
+        language=(args.language or None),
+        beam_size=1,
+        vad_filter=True,
+        condition_on_previous_text=False,
+    )
+    rows = []
+    for segment in segments:
+        text = " ".join(str(segment.text or "").split())
+        if not text:
+            continue
+        start = float(segment.start or 0.0)
+        end = float(segment.end or start + 0.2)
+        if args.max_seconds and start > args.max_seconds:
+            break
+        rows.append((start, end, text))
+    log(f"[Done] {len(rows)} segments in {time.time() - started:.1f}s ({info.duration:.1f}s of audio).")
+    sys.stdout = real_stdout
+    real_stdout.write(format_subtitles(rows, args.format))
+    real_stdout.flush()
+    return 0
+
+
+def format_ts(seconds: float, style: str) -> str:
+    total = max(0.0, float(seconds or 0.0))
+    hours = int(total // 3600)
+    minutes = int((total % 3600) // 60)
+    whole = int(total % 60)
+    millis = int(round((total - int(total)) * 1000))
+    carry = 1 if millis == 1000 else 0
+    if carry:
+        millis = 0
+        whole += 1
+    minutes += whole // 60
+    whole %= 60
+    hours += minutes // 60
+    minutes %= 60
+    separator = "." if style == "vtt" else ","
+    return f"{hours:02d}:{minutes:02d}:{whole:02d}{separator}{millis:03d}"
+
+
+def format_subtitles(rows, style: str) -> str:
+    """SRT/WebVTT with overlap trimming and a minimum on-screen time."""
+    cleaned = sorted([row for row in rows if row[2]], key=lambda row: row[0])
+    output = []
+    for index, (start, end, text) in enumerate(cleaned):
+        next_start = cleaned[index + 1][0] if index + 1 < len(cleaned) else None
+        if next_start is not None and end > next_start:
+            end = next_start
+        if end - start < 0.2:
+            end = start + 0.2
+        output.append((start, end, text))
+    if style == "vtt":
+        if not output:
+            return "WEBVTT\n\n"
+        cues = "\n\n".join(
+            f"{format_ts(start, 'vtt')} --> {format_ts(end, 'vtt')}\n{text}" for start, end, text in output
+        )
+        return "WEBVTT\n\n" + cues + "\n"
+    if not output:
+        return ""
+    return "\n\n".join(
+        f"{index + 1}\n{format_ts(start, 'srt')} --> {format_ts(end, 'srt')}\n{text}"
+        for index, (start, end, text) in enumerate(output)
+    ) + "\n"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="TwiX offline speech-to-text")
     parser.add_argument("--control", default=os.environ.get("TWIX_SPEECH_CONTROL", ""))
@@ -1453,8 +1539,17 @@ def main() -> int:
     parser.add_argument("--no-beep", action="store_true")
     parser.add_argument("--no-type", action="store_true")
     parser.add_argument("--stdout", action="store_true")
+    # Captions: transcribe a media FILE instead of the microphone. The Video
+    # applet uses this to produce subtitles; push-to-talk is untouched.
+    parser.add_argument("--file", default="")
+    parser.add_argument("--format", choices=["srt", "vtt"], default="srt")
+    parser.add_argument("--max-seconds", type=float, default=0.0)
     args = parser.parse_args()
 
+    # A file request never touches the microphone, the mutex or the overlay, so
+    # it is answered first and the process exits.
+    if args.file:
+        return transcribe_file(args)
     # Device enumeration must work while the warm engine owns the
     # single-instance mutex. Handle it before acquiring the mutex.
     if args.list_devices:
